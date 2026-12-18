@@ -13,6 +13,10 @@
 # Every kubectl delete is bounded by --timeout; a finalizer-blocked delete
 # degrades to a warning instead of hanging the script.
 #
+# Deprecated installer-owned Secrets/ConfigMaps are retained for helm rollback
+# until an explicit cleanup; uninstall.sh invokes cleanup (warning-only) and
+# cleanup deletes them, disabling rollback to cleaned revisions.
+#
 #   scripts/uninstall.sh                    # ask before deleting data
 #   scripts/uninstall.sh --config config.env
 
@@ -23,6 +27,13 @@ BUNDLE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/common.sh
 . "$SCRIPT_DIR/lib/common.sh"
 
+LLM_CONTRACT=""
+if [ -r "$SCRIPT_DIR/lib/llm_contract.py" ]; then
+    LLM_CONTRACT="$SCRIPT_DIR/lib/llm_contract.py"
+elif [ -r "$SCRIPT_DIR/../../common/llm_contract.py" ]; then
+    LLM_CONTRACT="$SCRIPT_DIR/../../common/llm_contract.py"
+fi
+
 CONFIG_FILE=""
 ASSUME_YES="false"
 
@@ -30,7 +41,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --config) CONFIG_FILE="$2"; shift 2 ;;
         --yes|-y) ASSUME_YES="true"; shift ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
         *) log_error "Unknown argument: $1"; exit 2 ;;
     esac
 done
@@ -51,6 +62,7 @@ fi
 uninstall_k8s() {
     KUBECTL="kubectl"
     [ -x "$BUNDLE_DIR/deps/bin/kubectl-linux-$(detect_arch)" ] && KUBECTL="$BUNDLE_DIR/deps/bin/kubectl-linux-$(detect_arch)"
+    export KUBECTL_BIN="$KUBECTL"
     HELM=""
     [ -x "$BUNDLE_DIR/deps/bin/helm-linux-$(detect_arch)" ] && HELM="$BUNDLE_DIR/deps/bin/helm-linux-$(detect_arch)"
     [ -z "$HELM" ] && command -v helm >/dev/null 2>&1 && HELM="helm"
@@ -99,15 +111,76 @@ uninstall_k8s() {
     fi
 
     # ------------------------------------------------------------------
-    # 2b. Installer-generated Secrets (labeled openan-offline-installer)
+    # 2b. Installer-owned Secrets (unified label + installer annotation)
     # ------------------------------------------------------------------
-    for secret in openan-rc-tls openan-oc-tls openan-ingress-client openan-public-tls \
-                  openan-registry-client openan-db-credentials openan-admin openan-llm-keys; do
-        if [ "$("$KUBECTL" -n "$ns" get secret "$secret" -o jsonpath='{.metadata.labels.openan-offline-installer}' 2>/dev/null)" = "true" ]; then
-            "$KUBECTL" -n "$ns" delete secret "$secret" --ignore-not-found --timeout=60s 2>/dev/null || true
-            log_info "Deleted generated TLS Secret: $secret"
+    # cleanup permanently deletes deprecated installer-owned resources, so
+    # helm rollback to revisions that referenced them is no longer possible.
+    if [ -n "$LLM_CONTRACT" ] && [ -r "$LLM_CONTRACT" ]; then
+        if ! python3 "$LLM_CONTRACT" cleanup \
+                --namespace "$ns" --release openan --installer offline; then
+            log_warn "Revisioned LLM Secret cleanup reported errors; continuing with ownership enumeration"
+            log_warn "Run cleanup explicitly; deleting deprecated resources disables rollback to cleaned revisions."
         fi
-    done
+    fi
+    owned_secrets="$("$KUBECTL" -n "$ns" get secret \
+        -l "app.kubernetes.io/managed-by=openan-installer" -o json 2>/dev/null | python3 -c '
+import json, re, sys
+fixed = {
+    "openan-rc-tls", "openan-oc-tls", "openan-ingress-client",
+    "openan-public-tls", "openan-registry-client",
+    "openan-db-credentials", "openan-admin",
+}
+revisioned = re.compile(r"^openan-(rc|oc)-llm-keys-rev-[0-9a-f]{16}$")
+try:
+    payload = json.load(sys.stdin)
+except (json.JSONDecodeError, ValueError):
+    sys.exit(0)
+for item in payload.get("items", []):
+    metadata = item.get("metadata") or {}
+    name = metadata.get("name", "")
+    annotations = metadata.get("annotations") or {}
+    if annotations.get("openan.kubernetes.io/installer") != "offline":
+        continue
+    deprecated = annotations.get("openan.kubernetes.io/lifecycle") == "deprecated"
+    if name in fixed or revisioned.fullmatch(name) or deprecated:
+        print(name)
+' 2>/dev/null || true)"
+    if [ -n "$owned_secrets" ]; then
+        for secret in $owned_secrets; do
+            if "$KUBECTL" -n "$ns" delete secret "$secret" \
+                    --ignore-not-found --timeout=60s 2>/dev/null; then
+                log_info "Deleted installer-owned Secret: $secret"
+            else
+                log_warn "Failed to delete installer-owned Secret: $secret"
+            fi
+        done
+    fi
+    owned_configmaps="$("$KUBECTL" -n "$ns" get configmap \
+        -l "app.kubernetes.io/managed-by=openan-installer" -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+except (json.JSONDecodeError, ValueError):
+    sys.exit(0)
+for item in payload.get("items", []):
+    metadata = item.get("metadata") or {}
+    name = metadata.get("name", "")
+    annotations = metadata.get("annotations") or {}
+    if annotations.get("openan.kubernetes.io/installer") != "offline":
+        continue
+    if annotations.get("openan.kubernetes.io/lifecycle") == "deprecated":
+        print(name)
+' 2>/dev/null || true)"
+    if [ -n "$owned_configmaps" ]; then
+        for configmap in $owned_configmaps; do
+            if "$KUBECTL" -n "$ns" delete configmap "$configmap" \
+                    --ignore-not-found --timeout=60s 2>/dev/null; then
+                log_info "Deleted deprecated installer-owned ConfigMap: $configmap"
+            else
+                log_warn "Failed to delete deprecated installer-owned ConfigMap: $configmap"
+            fi
+        done
+    fi
 
     # ------------------------------------------------------------------
     # 3. Drain pods (pvc-protection needs mounting pods gone first)

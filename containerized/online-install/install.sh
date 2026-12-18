@@ -49,7 +49,9 @@ Release and namespace default to "openan" without prompts; override them with
 --release/--namespace. Building from source is flag-driven, not a prompt.
 
 With --values the installer is non-interactive (CI / prepared environments);
-secrets must already exist as Kubernetes Secrets:
+secrets must already exist as Kubernetes Secrets. The --values path does not
+run the wizard, create revisioned LLM Secrets, or retire old LLM revisions:
+provide canonical values/Secrets yourself and run cleanup explicitly if needed.
 
   --values FILE          deploy with a reviewed values file (skips every prompt)
   --release NAME         Helm release name (default: openan)
@@ -64,8 +66,13 @@ secrets must already exist as Kubernetes Secrets:
   --metallb-values FILE  values for the MetalLB chart
   --ingress-chart TGZ    reviewed local ingress-nginx chart package (infra phase)
   --ingress-values FILE  values for the ingress-nginx chart
+  --llm-handoff PATH     non-secret migrate-legacy handoff for keep mode
+                         (interactive mode only; also read from LLM_HANDOFF_FILE)
 
 Secrets are collected only by configure.py and reach Kubernetes via kubectl stdin.
+Superseded LLM secrets stay deprecated for helm rollback; explicit cleanup
+(llm_contract.py cleanup or cleanup-legacy) deletes them and disables rollback
+to cleaned revisions.
 EOF
 }
 
@@ -155,13 +162,14 @@ METALLB_CHART=""
 METALLB_VALUES=""
 INGRESS_CHART=""
 INGRESS_VALUES=""
+LLM_HANDOFF_FILE="${LLM_HANDOFF_FILE:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --skip-build) SKIP_BUILD=true; shift ;;
         --skip-infra) SKIP_INFRA=true; shift ;;
-        --values|--release|--namespace|--tag|--registry-release|--orchestration-release|--metallb-chart|--metallb-values|--ingress-chart|--ingress-values)
+        --values|--release|--namespace|--tag|--registry-release|--orchestration-release|--metallb-chart|--metallb-values|--ingress-chart|--ingress-values|--llm-handoff)
             [ $# -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
             case "$1" in
                 --values) VALUES="$2" ;;
@@ -174,6 +182,7 @@ while [ $# -gt 0 ]; do
                 --metallb-values) METALLB_VALUES="$2" ;;
                 --ingress-chart) INGRESS_CHART="$2" ;;
                 --ingress-values) INGRESS_VALUES="$2" ;;
+                --llm-handoff) LLM_HANDOFF_FILE="$2" ;;
             esac
             shift 2 ;;
         *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
@@ -502,7 +511,37 @@ if [ -n "$BUILD_TAG" ]; then
     # per-component overrides.
     CONFIGURE_ARGS+=(--tag "$BUILD_TAG")
 fi
+if [ -n "$LLM_HANDOFF_FILE" ]; then
+    CONFIGURE_ARGS+=(--llm-handoff "$LLM_HANDOFF_FILE")
+fi
+PREVIOUS_VALUES_FILE=""
+cleanup_previous_values() {
+    if [ -n "$PREVIOUS_VALUES_FILE" ] && [ -f "$PREVIOUS_VALUES_FILE" ]; then
+        rm -f "$PREVIOUS_VALUES_FILE"
+    fi
+}
+trap cleanup_previous_values EXIT
+if helm status "$RELEASE" -n "$NAMESPACE" >/dev/null 2>&1; then
+    if PREVIOUS_VALUES_FILE="$(mktemp "${TMPDIR:-/tmp}/openan-previous-values.XXXXXX")"; then
+        chmod 600 "$PREVIOUS_VALUES_FILE"
+        if helm get values "$RELEASE" -n "$NAMESPACE" -o json \
+                | python3 "$SCRIPT_DIR/configure.py" --sanitize-previous-values > "$PREVIOUS_VALUES_FILE"; then
+            CONFIGURE_ARGS+=(--previous-values "$PREVIOUS_VALUES_FILE")
+        else
+            log_warn "Could not sanitize previous Helm values (for example legacy layout or non-empty inline apiKey); keep mode is unavailable. Continuing as a fresh configuration: choose now/clear or run migrate-legacy."
+            rm -f "$PREVIOUS_VALUES_FILE"
+            PREVIOUS_VALUES_FILE=""
+        fi
+    else
+        PREVIOUS_VALUES_FILE=""
+        log_warn "Could not create a private previous-values file; continuing as a fresh configuration"
+    fi
+fi
 python3 "$SCRIPT_DIR/configure.py" "${CONFIGURE_ARGS[@]}"
+if [ -n "$PREVIOUS_VALUES_FILE" ]; then
+    rm -f "$PREVIOUS_VALUES_FILE"
+    PREVIOUS_VALUES_FILE=""
+fi
 log_info "Linting the chart against the generated values"
 helm lint "$SCRIPT_DIR/openan-chart" --namespace "$NAMESPACE" --values "$VALUES"
 
@@ -615,6 +654,12 @@ if ! helm upgrade --install "$RELEASE" "$SCRIPT_DIR/openan-chart" \
         --wait --timeout 10m; then
     log_error "Helm deploy failed; inspect with: kubectl -n $NAMESPACE get pods"
     exit 1
+fi
+if ! python3 "$SCRIPT_DIR/../common/llm_contract.py" retire \
+        --namespace "$NAMESPACE" --release "$RELEASE" --values "$VALUES" --installer online; then
+    log_warn "LLM Secret retirement failed; inspect old revisioned LLM Secrets in namespace $NAMESPACE"
+else
+    log_info "Old revisioned LLM Secrets stay deprecated for helm rollback; explicit cleanup deletes them and disables rollback to cleaned revisions."
 fi
 
 # Optional agent examples server: demo agents run inside the OC pod via

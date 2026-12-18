@@ -1,0 +1,23 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{- range $component := list "registry" "orchestration" }}
+{{- $c := index $.Values $component }}
+{{- if $c.enabled }}
+{{- range $cap, $model := $c.llm }}
+{{- if and $model.existingSecret (not $model.existingSecretKey) }}
+{{- fail (printf "%s.llm.%s.existingSecretKey is required when existingSecret is set" $component $cap) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.registry.enabled }}
+{{- if not .Values.registry.modelsConfigMap }}
+{{- range $cap, $model := .Values.registry.llm }}
+{{- if and $model.model (not (has (default "openai_compatible" $model.provider) (list "openai_compatible" "openai"))) }}
+{{- fail (printf "registry.llm.%s shortcut supports OpenAI-compatible only; use modelsConfigMap for provider/auth extensions" $cap) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

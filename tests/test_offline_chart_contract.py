@@ -209,8 +209,9 @@ def test_models_yaml_mounted_for_both_services():
                    "registry.llm.embed.model": "m-embed", "registry.llm.embed.url": "http://llm/v1/embeddings",
                    "orchestration.llm.chat.model": "m-orch", "orchestration.llm.chat.url": "http://llm/v1/chat/completions"})
     rc_models = docs["ConfigMap/registry-center-models"]["data"]["models.yaml"]
-    assert "model: m-chat" in rc_models
-    assert "model: m-embed" in rc_models
+    rc_parsed = yaml.safe_load(rc_models)["models"]
+    assert rc_parsed["chat"]["model"] == "m-chat"
+    assert rc_parsed["embed"]["model"] == "m-embed"
     assert "api_key_env: LLM_CHAT_API_KEY" in rc_models
     assert "api_key_env: LLM_EMBED_API_KEY" in rc_models
     assert "apiKey" not in rc_models  # secrets never in the ConfigMap
@@ -241,8 +242,8 @@ def test_orchestration_embed_rerank_llm_renders():
     assert oc_capabilities["rerank"]["model"] == "m-oc-rerank"
     assert oc_capabilities["rerank"]["api_key_env"] == "LLM_RERANK_API_KEY"
     config = docs["ConfigMap/orchestration-center-config"]["data"]
-    assert config["LLM_EMBED_MODEL"] == "m-oc-embed"
-    assert config["LLM_RERANK_URL"] == "http://llm/v1/rerank"
+    assert "LLM_EMBED_MODEL" not in config
+    assert "LLM_RERANK_URL" not in config
     secret = docs["Secret/orchestration-center-secret"]["stringData"]
     assert secret["llm-embed-api-key"] == "oc-embed-key"
     assert "llm-rerank-api-key" not in secret  # no rerank apiKey set

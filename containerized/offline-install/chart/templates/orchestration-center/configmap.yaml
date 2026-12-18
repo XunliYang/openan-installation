@@ -56,16 +56,13 @@ data:
   REGISTRY_CLIENT_CERT: "/opt/orchestration-center/etc/registry_tls/client.cer"
   REGISTRY_CLIENT_KEY: "/opt/orchestration-center/etc/registry_tls/client_key.pem"
   {{- end }}
-
-  # LLM Chat
-  LLM_CHAT_MODEL: {{ .Values.orchestration.llm.chat.model | quote }}
-  LLM_CHAT_URL: {{ .Values.orchestration.llm.chat.url | quote }}
-
-  # LLM Embed (workflow semantic retrieval)
-  LLM_EMBED_MODEL: {{ .Values.orchestration.llm.embed.model | quote }}
-  LLM_EMBED_URL: {{ .Values.orchestration.llm.embed.url | quote }}
-
-  # LLM Rerank (optional, top-N retrieval)
-  LLM_RERANK_MODEL: {{ .Values.orchestration.llm.rerank.model | quote }}
-  LLM_RERANK_URL: {{ .Values.orchestration.llm.rerank.url | quote }}
+  {{- with .Values.orchestration.a2atLlm.provider }}
+  A2AT_LLM_PROVIDER: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.orchestration.a2atLlm.model }}
+  A2AT_LLM_MODEL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.orchestration.a2atLlm.baseUrl }}
+  A2AT_LLM_BASE_URL: {{ . | quote }}
+  {{- end }}
 {{- end }}

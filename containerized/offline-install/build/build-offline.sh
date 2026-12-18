@@ -137,6 +137,8 @@ mkdir -p "$BUNDLE/images" "$BUNDLE/deps/bin" "$BUNDLE/deps/manifests"
 
 log_step "Assembling bundle at $BUNDLE"
 cp -r "$OFFLINE_SRC/scripts" "$BUNDLE/scripts"
+mkdir -p "$BUNDLE/scripts/lib"
+cp "$REPO_ROOT/containerized/common/llm_contract.py" "$BUNDLE/scripts/lib/llm_contract.py"
 cp -r "$OFFLINE_SRC/chart" "$BUNDLE/chart"
 # The gen_certs tools live at the repo root (moved there by 1c6367f);
 # $OFFLINE_SRC/tool only has a stale symlink — copy from $REPO_ROOT so the

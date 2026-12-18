@@ -21,6 +21,10 @@ spec:
     metadata:
       labels:
         {{- include "openan.orchestration.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/orchestration-center/configmap.yaml") . | sha256sum }}
+        checksum/models: {{ include (print $.Template.BasePath "/orchestration-center/models.yaml") . | sha256sum }}
+        checksum/llm: {{ default "" .Values.orchestration.llmRevision | toString | sha256sum }}
     spec:
       securityContext:
         fsGroup: 10001
@@ -114,13 +118,20 @@ spec:
         - name: LLM_CONFIG_FILE
           value: /opt/orchestration-center/etc/config/models.yaml
         {{- range $cap, $model := .Values.orchestration.llm }}
-        {{- if and $model.model (not $model.keyless) (or $model.apiKey $model.existingSecret) }}
+        {{- if or $model.existingSecret $model.apiKey }}
         - name: LLM_{{ upper $cap }}_API_KEY
           valueFrom:
             secretKeyRef:
               name: {{ default "orchestration-center-secret" $model.existingSecret }}
               key: {{ ternary $model.existingSecretKey (printf "llm-%s-api-key" $cap) (not (empty $model.existingSecret)) }}
         {{- end }}
+        {{- end }}
+        {{- if .Values.orchestration.a2atLlm.existingSecret }}
+        - name: A2AT_LLM_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.orchestration.a2atLlm.existingSecret }}
+              key: {{ .Values.orchestration.a2atLlm.existingSecretKey }}
         {{- end }}
         startupProbe:
           {{- toYaml .Values.orchestration.startupProbe | nindent 10 }}

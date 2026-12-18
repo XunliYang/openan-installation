@@ -189,47 +189,66 @@ def test_wizard_secret_only_uses_stdin_and_sanitizes_errors(monkeypatch):
     assert all("canary-secret" not in json.dumps(command) for command, _ in calls)
     document = json.loads(calls[-1][1]["input"])
     assert base64.b64decode(document["data"]["password"]) == b"canary-secret"
+    assert document["metadata"]["labels"] == {
+        "app.kubernetes.io/managed-by": "openan-installer",
+    }
+    assert document["metadata"]["annotations"] == {
+        "openan.kubernetes.io/installer": "online",
+    }
 
 
 def test_wizard_never_overwrites_an_existing_secret(monkeypatch):
-    # An operator-created Secret (no wizard label) must never be touched.
+    # An operator-created Secret (foreign metadata) must never be touched.
     module = wizard()
     calls = []
     def run(command, **kwargs):
         calls.append(command)
+        if "json" in command:
+            metadata = {
+                "name": "runtime",
+                "namespace": "openan",
+                "labels": {"app": "operator"},
+                "annotations": {},
+                "resourceVersion": "1",
+            }
+            return subprocess.CompletedProcess(
+                command, 0, json.dumps({"metadata": metadata}), ""
+            )
         return subprocess.CompletedProcess(command, 0, "secret/runtime\n", "")
     monkeypatch.setattr(module.subprocess, "run", run)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="already exists"):
         module.create_secret("openan", "runtime", {"password": "canary-secret"})
-    # exists-check + label-check only; no create was ever submitted
+    # exists-check + metadata-check only; no create was ever submitted
     assert len(calls) == 2 and not any("create" in " ".join(map(str, c)) for c in calls)
 
 
-def test_wizard_rerun_reuses_its_own_secrets_and_configmaps(monkeypatch, capsys):
+def test_wizard_rerun_reuses_its_own_secrets(monkeypatch, capsys):
     # A leftover from an interrupted wizard run must not dead-end the re-run:
-    # wizard-labelled objects are adopted (idempotent re-run), never
-    # re-created — the same contract as the offline installer's labelled
-    # Secrets. Recovery from a midway crash is simply "run the wizard again".
+    # wizard-owned objects are adopted (idempotent re-run), never re-created —
+    # the same contract as the offline installer's Secrets. Recovery from a
+    # midway crash is simply "run the wizard again".
     module = wizard()
     calls = []
+    owned_metadata = {
+        "labels": {"app.kubernetes.io/managed-by": "openan-installer"},
+        "annotations": {"openan.kubernetes.io/installer": "online"},
+        "resourceVersion": "1",
+    }
 
     def run(command, **kwargs):
         calls.append(command)
         argv = " ".join(map(str, command))
-        if "jsonpath" in argv:
-            # label check: the object carries the wizard label
-            return subprocess.CompletedProcess(command, 0, "true\n", "")
         if "get secret" in argv:
+            if "-o json" in argv:
+                metadata = dict(owned_metadata, name="openan-pg", namespace="openan")
+                return subprocess.CompletedProcess(command, 0, json.dumps({"metadata": metadata}), "")
             return subprocess.CompletedProcess(command, 0, "secret/openan-pg\n", "")
-        if "get configmap" in argv:
-            return subprocess.CompletedProcess(command, 0, "configmap/openan-rc-models\n", "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(module.subprocess, "run", run)
     module.create_secret("openan", "openan-pg", {"postgres-password": "canary-secret"})
-    module.create_configmap("openan", "openan-rc-models", {"models.yaml": "..."})
-    # exists-check + label-check per object; no create submitted, no values echoed
-    assert len(calls) == 4 and not any("create" in " ".join(map(str, c)) for c in calls)
+    # exists-check + metadata-check per object; no create submitted, no values echoed
+    assert len(calls) == 2 and not any("create" in " ".join(map(str, c)) for c in calls)
     captured = capsys.readouterr().out
     assert "canary-secret" not in captured
     # The reuse notice must be explicit that this run's entries do not apply
@@ -277,12 +296,11 @@ def test_wizard_https_invokes_repo_root_gen_certs(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "yes"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "yes"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     saved = {}
     monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda ns, name, data: None)
     gen_calls = []
     monkeypatch.setattr(module.subprocess, "run",
                         _https_cert_run(gen_calls, vip="10.250.100.100", node_ip="192.168.200.137"))
@@ -314,12 +332,11 @@ def test_wizard_https_values_match_the_chart_contract(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "yes"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "yes"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     saved = {}
     monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda ns, name, data: None)
     gen_calls = []
     monkeypatch.setattr(module.subprocess, "run", _https_cert_run(gen_calls))
     output = tmp_path / "values.json"
@@ -384,12 +401,11 @@ def test_wizard_https_node_ip_entry_when_no_vip(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "yes"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "yes"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     saved = {}
     monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda ns, name, data: None)
     gen_calls = []
     monkeypatch.setattr(module.subprocess, "run",
                         _https_cert_run(gen_calls, vip="", node_ip="192.168.200.137"))
@@ -415,12 +431,11 @@ def test_wizard_https_disabled_keeps_plain_http_entry(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "no"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     saved = {}
     monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda ns, name, data: None)
 
     def fake_run(command, **kwargs):
         argv = [str(part) for part in command]
@@ -482,12 +497,12 @@ def test_wizard_generated_values_contain_references_not_credentials(tmp_path, mo
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "no"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     saved = {}
     monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "{}", ""))
+    monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     output = tmp_path / "values.json"
     module.configure("openan", "openan", output)
     values = json.loads(output.read_text(encoding="utf-8"))
@@ -517,7 +532,7 @@ def test_wizard_in_cluster_default_values_shape(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "no"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     saved = {}
@@ -545,12 +560,11 @@ def test_wizard_registry_only_completes_and_disables_frontend(tmp_path, monkeypa
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0"],
-        chooses=["registry", "in-cluster", "postgresql", "skip", "auto", "no"],
+        chooses=["registry", "in-cluster", "postgresql", "clear", "auto", "no"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     saved = {}
     monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda *args: None)
     monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     monkeypatch.setattr(module, "first_node", lambda: None)
     monkeypatch.setattr(module, "has_default_storageclass", lambda: True)
@@ -585,7 +599,7 @@ def test_wizard_in_cluster_mysql_flow(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "mysql", "skip", "auto", "no"],
+        chooses=["all", "workflow-designer", "in-cluster", "mysql", "clear", "auto", "no"],
         secrets=["MyRootPass123!", "AdminPass123!xy"],
     )
     saved = {}
@@ -608,12 +622,11 @@ def test_wizard_external_sql_flow(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0", "gauss", "gauss.internal", "5433"],
-        chooses=["all", "workflow-designer", "external SQL", "skip", "auto", "no"],
+        chooses=["all", "workflow-designer", "external SQL", "clear", "auto", "no"],
         secrets=["ExtSecret123!", "AdminPass123!xy"],
     )
     saved = {}
     monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda *args: None)
     monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     # No default StorageClass: the external-SQL fallback emits the shared
     # class for the rc/oc runtime PVs (no database PV — nothing is bundled).
@@ -636,7 +649,7 @@ def test_wizard_external_sql_flow(tmp_path, monkeypatch):
     assert "ExtSecret123!" not in output.read_text(encoding="utf-8")
 
 
-def test_wizard_generate_models_keeps_keys_only_in_runtime_secrets(tmp_path, monkeypatch):
+def test_wizard_generate_models_keeps_keys_only_in_dedicated_llm_secrets(tmp_path, monkeypatch):
     module = wizard()
     # Interaction: all, tags, frontend, LLM=now + chat model/URL + reuse + no embed/rerank
     # + no a2at, signing=auto
@@ -647,30 +660,46 @@ def test_wizard_generate_models_keeps_keys_only_in_runtime_secrets(tmp_path, mon
             "rc-model-id", "https://llm.example/v1/chat/completions",
         ],
         chooses=["all", "workflow-designer", "in-cluster", "postgresql", "now", "yes", "no", "no", "auto"],
-        secrets=["rc-llm-key", "PgSecret9!", "AdminPassw0rd!xy"],
+        secrets=["LlmKeyOnly9!", "PgSecret9!", "AdminPassw0rd!xy"],
         optional=iter(["", "", ""]),           # embed/rerank/a2at all skipped
     )
-    saved, configmaps = {}, {}
-    monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda ns, name, data: configmaps.update({name: data}))
+    saved = {}
+
+    def capture_llm_secret(ns, document):
+        name = document["metadata"]["name"]
+        saved[name] = {
+            key: base64.b64decode(value).decode()
+            for key, value in document["data"].items()
+        }
+
+    monkeypatch.setattr(module, "create_secret", lambda ns, name, data, **kw: saved.update({name: data}))
+    monkeypatch.setattr(module.llm_contract, "create_owned_secret", capture_llm_secret)
     monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     output = tmp_path / "values.json"
     module.configure("openan", "openan", output, tag="tested")
     text = output.read_text(encoding="utf-8")
     values = json.loads(text)
 
-    rc_models = configmaps["openan-rc-models"]["models.yaml"]
-    oc_models = configmaps["openan-oc-models"]["models.yaml"]
-    assert "api_key_env: LLM_CHAT_API_KEY" in rc_models and "api_key_env: LLM_CHAT_API_KEY" in oc_models
-    assert '"rc-model-id"' in rc_models and '"rc-model-id"' in oc_models
-    assert "rc-llm-key" not in rc_models and "rc-llm-key" not in oc_models
-    assert values["registry"]["modelsConfigMap"] == "openan-rc-models"
-    assert values["orchestration"]["modelsConfigMap"] == "openan-oc-models"
-    assert saved["openan-rc-runtime"]["LLM_CHAT_API_KEY"] == "rc-llm-key"
-    assert saved["openan-oc-runtime"]["LLM_CHAT_API_KEY"] == "rc-llm-key"
+    rc_secret = values["registry"]["llm"]["chat"]["existingSecret"]
+    oc_secret = values["orchestration"]["llm"]["chat"]["existingSecret"]
+    assert rc_secret.startswith("openan-rc-llm-keys-rev-")
+    assert oc_secret.startswith("openan-oc-llm-keys-rev-")
+    assert values["registry"]["modelsConfigMap"] == ""
+    assert values["orchestration"]["modelsConfigMap"] == ""
+    assert values["registry"]["llm"]["chat"]["model"] == "rc-model-id"
+    assert values["orchestration"]["llm"]["chat"]["model"] == "rc-model-id"
+    for component in ("registry", "orchestration"):
+        for capability in ("embed", "rerank"):
+            assert values[component]["llm"][capability]["model"] == ""
+            assert values[component]["llm"][capability]["existingSecret"] == ""
+    assert saved[rc_secret] == {"registry-llm-chat-api-key": "LlmKeyOnly9!"}
+    assert saved[oc_secret] == {"orchestration-llm-chat-api-key": "LlmKeyOnly9!"}
+    assert "LlmKeyOnly9!" not in text
+    assert "LLM_CHAT_API_KEY" not in saved["openan-rc-runtime"]
+    assert "LLM_CHAT_API_KEY" not in saved["openan-oc-runtime"]
     assert saved["openan-oc-runtime"]["OC_ADMIN_INITIAL_PASSWORD"] == "AdminPassw0rd!xy"
     assert "REGISTRY_ACCESS_TOKEN" in saved["openan-oc-runtime"]
-    for secret in ("rc-llm-key", "AdminPassw0rd!xy", "PgSecret9!"):
+    for secret in ("LlmKeyOnly9!", "AdminPassw0rd!xy", "PgSecret9!"):
         assert secret not in text
 
 
@@ -725,7 +754,7 @@ def test_wizard_rejects_missing_public_dependencies_before_secrets(tmp_path, mon
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0", "my-signing-secret"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "secret", "no"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "secret", "no"],
         secrets=None,
     )
     # kubectl get returns non-zero -> reference check fails
@@ -749,7 +778,7 @@ def test_wizard_local_storage_fallback_values(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.0.0", "v1.0.0"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "no"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     # No default StorageClass and a detectable node: the fallback engages
@@ -757,7 +786,6 @@ def test_wizard_local_storage_fallback_values(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "first_node", lambda: "node-1")
     monkeypatch.setattr(module, "has_default_storageclass", lambda: False)
     monkeypatch.setattr(module, "create_secret", lambda *args: None)
-    monkeypatch.setattr(module, "create_configmap", lambda *args: None)
     monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     output = tmp_path / "values.json"
     module.configure("openan", "openan", output, tag="tested")
@@ -776,11 +804,10 @@ def test_wizard_per_component_image_tags(tmp_path, monkeypatch):
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.1.2", "main-20261019", "v2.0.0"],
-        chooses=["all", "portal", "in-cluster", "postgresql", "skip", "auto", "no"],
+        chooses=["all", "portal", "in-cluster", "postgresql", "clear", "auto", "no"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     monkeypatch.setattr(module, "create_secret", lambda *args: None)
-    monkeypatch.setattr(module, "create_configmap", lambda *args: None)
     monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     output = tmp_path / "values.json"
     module.configure("openan", "openan", output)
@@ -795,11 +822,10 @@ def test_wizard_frontend_workflow_designer_follows_orchestration_tag(tmp_path, m
     _mock_wizard(
         monkeypatch, module,
         asks=["v1.1.2", "main-20261019"],
-        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "skip", "auto", "no"],
+        chooses=["all", "workflow-designer", "in-cluster", "postgresql", "clear", "auto", "no"],
         secrets=["PgSecret123!", "AdminPass123!xy"],
     )
     monkeypatch.setattr(module, "create_secret", lambda *args: None)
-    monkeypatch.setattr(module, "create_configmap", lambda *args: None)
     monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     output = tmp_path / "values.json"
     module.configure("openan", "openan", output)
@@ -828,25 +854,52 @@ def test_wizard_optional_models_and_a2at_land_in_values_and_secrets(tmp_path, mo
         ],
         optional=iter(["rc-embed-model", "", "a2at-model"]),  # embed model, rerank skip, a2at model
     )
-    saved, configmaps = {}, {}
-    monkeypatch.setattr(module, "create_secret", lambda ns, name, data: saved.update({name: data}))
-    monkeypatch.setattr(module, "create_configmap", lambda ns, name, data: configmaps.update({name: data}))
+    saved = {}
+
+    def capture_llm_secret(ns, document):
+        name = document["metadata"]["name"]
+        saved[name] = {
+            key: base64.b64decode(value).decode()
+            for key, value in document["data"].items()
+        }
+
+    monkeypatch.setattr(module, "create_secret", lambda ns, name, data, **kw: saved.update({name: data}))
+    monkeypatch.setattr(module.llm_contract, "create_owned_secret", capture_llm_secret)
     monkeypatch.setattr(module.subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0, "", ""))
     output = tmp_path / "values.json"
     module.configure("openan", "openan", output, tag="tested")
     text = output.read_text(encoding="utf-8")
     values = json.loads(text)
-    rc_models = configmaps["openan-rc-models"]["models.yaml"]
-    oc_models = configmaps["openan-oc-models"]["models.yaml"]
-    assert "embed:" in rc_models and "api_key_env: LLM_EMBED_API_KEY" in rc_models
-    assert "rerank:" not in rc_models  # skipped for registry
-    assert "embed:" in oc_models and "rerank:" not in oc_models
-    assert saved["openan-rc-runtime"]["LLM_EMBED_API_KEY"] == "rc-embed-key"
-    assert "LLM_RERANK_API_KEY" not in saved["openan-rc-runtime"]
-    assert saved["openan-oc-runtime"]["LLM_EMBED_API_KEY"] == "rc-embed-key"
-    assert saved["openan-oc-runtime"]["A2AT_LLM_API_KEY"] == "a2at-key"
-    assert values["orchestration"]["a2atLlm"] == {"provider": "openai", "model": "a2at-model",
-                                                  "baseUrl": "https://api.example.com/v1"}
+    rc_secret = values["registry"]["llm"]["chat"]["existingSecret"]
+    oc_secret = values["orchestration"]["llm"]["chat"]["existingSecret"]
+    assert rc_secret.startswith("openan-rc-llm-keys-rev-")
+    assert oc_secret.startswith("openan-oc-llm-keys-rev-")
+    assert values["registry"]["llm"]["embed"]["model"] == "rc-embed-model"
+    assert values["registry"]["llm"]["embed"]["url"] == "https://llm.example/v1/embeddings"
+    assert values["registry"]["llm"]["embed"]["existingSecret"] == rc_secret
+    assert values["registry"]["llm"]["rerank"]["model"] == ""
+    assert values["registry"]["llm"]["rerank"]["existingSecret"] == ""
+    assert values["orchestration"]["llm"]["embed"]["model"] == "rc-embed-model"
+    assert values["orchestration"]["llm"]["embed"]["existingSecretKey"] == "orchestration-llm-embed-api-key"
+    assert values["orchestration"]["llm"]["rerank"]["model"] == ""
+    assert saved[rc_secret] == {
+        "registry-llm-chat-api-key": "rc-chat-key",
+        "registry-llm-embed-api-key": "rc-embed-key",
+    }
+    assert "LLM_EMBED_API_KEY" not in saved["openan-rc-runtime"]
+    assert "registry-llm-rerank-api-key" not in saved[rc_secret]
+    assert saved[oc_secret] == {
+        "orchestration-llm-chat-api-key": "rc-chat-key",
+        "orchestration-llm-embed-api-key": "rc-embed-key",
+        "orchestration-a2at-api-key": "a2at-key",
+    }
+    assert "LLM_EMBED_API_KEY" not in saved["openan-oc-runtime"]
+    assert "A2AT_LLM_API_KEY" not in saved["openan-oc-runtime"]
+    assert values["orchestration"]["a2atLlm"] == {
+        "provider": "openai", "model": "a2at-model", "baseUrl": "https://api.example.com/v1",
+        "existingSecret": oc_secret,
+        "existingSecretKey": "orchestration-a2at-api-key",
+    }
     for secret in ("rc-chat-key", "rc-embed-key", "a2at-key", "AdminPassw0rd!xy"):
         assert secret not in text
 

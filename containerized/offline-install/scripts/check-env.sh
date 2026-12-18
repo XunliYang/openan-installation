@@ -58,11 +58,21 @@ STORAGE_NODE="${STORAGE_NODE:-}"
 DB_TYPE="${DB_TYPE:-mysql}"
 FRONTEND_TYPE="${FRONTEND_TYPE:-portal}"
 OC_ADMIN_PASSWORD="${OC_ADMIN_PASSWORD:-}"
+LLM_MODE="${LLM_MODE:-}"
 REGISTRY_CHAT_URL="${REGISTRY_CHAT_URL:-}"
+REGISTRY_EMBED_URL="${REGISTRY_EMBED_URL:-}"
+REGISTRY_RERANK_URL="${REGISTRY_RERANK_URL:-}"
+ORCH_CHAT_URL="${ORCH_CHAT_URL:-}"
+ORCH_EMBED_URL="${ORCH_EMBED_URL:-}"
+ORCH_RERANK_URL="${ORCH_RERANK_URL:-}"
+ORCH_A2AT_BASE_URL="${ORCH_A2AT_BASE_URL:-}"
 LLM_VALIDATE="${LLM_VALIDATE:-false}"
 
 if [ -n "$CONFIG_FILE" ]; then
+    [ -r "$CONFIG_FILE" ] || { log_error "Config file not readable: $CONFIG_FILE"; exit 1; }
+    validate_config_permissions "$CONFIG_FILE" || exit 2
     load_config "$CONFIG_FILE"
+    unexport_llm_secret_env
 fi
 
 FAILURES=()
@@ -73,6 +83,12 @@ fail() { echo -e "  ${RED}[FAIL]${NC} $1"; FAILURES+=("$1"); }
 warn() { echo -e "  ${YELLOW}[WARN]${NC} $1"; WARNINGS+=("$1"); }
 
 section() { echo ""; echo -e "${CYAN}== $1 ==${NC}"; }
+
+section "LLM configuration"
+case "$LLM_MODE" in
+    ""|configure|keep|clear) pass "LLM_MODE: ${LLM_MODE:-auto}" ;;
+    *) fail "LLM_MODE must be configure, keep, or clear (got: $LLM_MODE)" ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Shared checks
@@ -133,6 +149,21 @@ if [ -r "$BUNDLE_DIR/SHA256SUMS" ]; then
     fi
 else
     warn "SHA256SUMS not found, skipping integrity check"
+fi
+if [ -r "$SCRIPT_DIR/lib/llm_contract.py" ]; then
+    if python3 -c 'import importlib.util, sys; spec = importlib.util.spec_from_file_location("llm_contract", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); assert m.REVISION_RE.fullmatch(m.new_revision())' "$SCRIPT_DIR/lib/llm_contract.py" >/dev/null 2>&1; then
+        pass "shared llm_contract.py present and importable"
+    else
+        fail "scripts/lib/llm_contract.py is present but not importable"
+    fi
+elif [ -r "$SCRIPT_DIR/../../common/llm_contract.py" ]; then
+    if python3 -c 'import importlib.util, sys; spec = importlib.util.spec_from_file_location("llm_contract", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); assert m.REVISION_RE.fullmatch(m.new_revision())' "$SCRIPT_DIR/../../common/llm_contract.py" >/dev/null 2>&1; then
+        pass "shared common/llm_contract.py importable (source tree)"
+    else
+        fail "common/llm_contract.py is present but not importable"
+    fi
+else
+    fail "scripts/lib/llm_contract.py missing from the bundle"
 fi
 
 need_image_tar() {
@@ -294,13 +325,31 @@ check_k8s() {
         pass "disk space looks sufficient"
     fi
 
-    if [ -n "$REGISTRY_CHAT_URL" ] && [ "$LLM_VALIDATE" = "true" ]; then
-        section "LLM"
-        if curl -sf -m 5 -o /dev/null "$REGISTRY_CHAT_URL"; then
-            pass "LLM endpoint reachable: $REGISTRY_CHAT_URL"
-        else
-            warn "LLM endpoint not reachable: $REGISTRY_CHAT_URL"
-        fi
+    if [ "$LLM_VALIDATE" = "true" ]; then
+        local llm_checked="false" llm_entry llm_label llm_url
+        local llm_endpoints=(
+            "registry chat:$REGISTRY_CHAT_URL"
+            "registry embed:$REGISTRY_EMBED_URL"
+            "registry rerank:$REGISTRY_RERANK_URL"
+            "orchestration chat:$ORCH_CHAT_URL"
+            "orchestration embed:$ORCH_EMBED_URL"
+            "orchestration rerank:$ORCH_RERANK_URL"
+            "orchestration a2at:$ORCH_A2AT_BASE_URL"
+        )
+        for llm_entry in "${llm_endpoints[@]}"; do
+            llm_label="${llm_entry%%:*}"
+            llm_url="${llm_entry#*:}"
+            [ -n "$llm_url" ] || continue
+            if [ "$llm_checked" = "false" ]; then
+                section "LLM"
+                llm_checked="true"
+            fi
+            if curl -sf -m 5 -o /dev/null "$llm_url"; then
+                pass "LLM endpoint reachable ($llm_label): $llm_url"
+            else
+                warn "LLM endpoint not reachable ($llm_label): $llm_url"
+            fi
+        done
     fi
 }
 

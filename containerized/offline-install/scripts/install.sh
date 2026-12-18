@@ -15,9 +15,16 @@
 #   scripts/install.sh --config config.env   # non-interactive
 #   scripts/install.sh --config config.env --yes --skip-check
 #
+# Configuration (config.env): full LLM capabilities per component
+# (REGISTRY_{CHAT,EMBED,RERANK}_*, ORCH_{CHAT,EMBED,RERANK}_*) plus
+# ORCH_A2AT_*, LLM_MODE=configure|keep|clear, and optional
+# LLM_HANDOFF_FILE=<path> for the one-time legacy migration keep mode.
+# Keep config.env mode 0600 when it contains passwords or API keys.
+#
 # Re-running against an existing release upgrades it in place
-# (helm upgrade --install): infrastructure and Secrets are reused, the
-# values file is regenerated from the current answers.
+# (helm upgrade --install): infrastructure and non-LLM credentials are reused;
+# LLM_MODE controls revisioned LLM Secrets/models (configure), preservation
+# (keep), or Chart placeholders (clear).
 
 set -euo pipefail
 
@@ -29,6 +36,21 @@ BUNDLE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/common.sh
 . "$SCRIPT_DIR/lib/common.sh"
 
+LLM_INSTALL="$SCRIPT_DIR/lib/llm_install.py"
+LLM_CONTRACT=""
+if [ -r "$SCRIPT_DIR/lib/llm_contract.py" ]; then
+    LLM_CONTRACT="$SCRIPT_DIR/lib/llm_contract.py"
+elif [ -r "$SCRIPT_DIR/../../common/llm_contract.py" ]; then
+    LLM_CONTRACT="$SCRIPT_DIR/../../common/llm_contract.py"
+else
+    log_error "Shared LLM contract module missing (expected $SCRIPT_DIR/lib/llm_contract.py in the bundle or containerized/common/llm_contract.py in the source tree)."
+    exit 1
+fi
+if [ ! -r "$LLM_INSTALL" ]; then
+    log_error "Offline LLM installer helper missing: $LLM_INSTALL"
+    exit 1
+fi
+
 CONFIG_FILE=""
 SKIP_CHECK="false"
 ASSUME_YES="false"
@@ -39,7 +61,7 @@ while [ $# -gt 0 ]; do
                       CONFIG_FILE="$2"; shift 2 ;;
         --yes|-y)     ASSUME_YES="true"; shift ;;
         --skip-check) SKIP_CHECK="true"; shift ;;
-        -h|--help)    sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help)    sed -n '2,27p' "$0"; exit 0 ;;
         *) log_error "Unknown argument: $1"; exit 2 ;;
     esac
 done
@@ -88,20 +110,40 @@ PORTAL_IMAGE="project-openan/openan-portal:v1.0.0"
 OC_ADMIN_PASSWORD=""
 POSTGRES_IMAGE="library/postgres:15-alpine"
 MYSQL_IMAGE="library/mysql:8.4.3"
+LLM_MODE=""
+LLM_HANDOFF_FILE="${LLM_HANDOFF_FILE:-}"
 REGISTRY_CHAT_MODEL=""
 REGISTRY_CHAT_URL=""
 REGISTRY_CHAT_APIKEY=""
+REGISTRY_EMBED_MODEL=""
+REGISTRY_EMBED_URL=""
+REGISTRY_EMBED_APIKEY=""
+REGISTRY_RERANK_MODEL=""
+REGISTRY_RERANK_URL=""
+REGISTRY_RERANK_APIKEY=""
 ORCH_CHAT_MODEL=""
 ORCH_CHAT_URL=""
 ORCH_CHAT_APIKEY=""
+ORCH_EMBED_MODEL=""
+ORCH_EMBED_URL=""
+ORCH_EMBED_APIKEY=""
+ORCH_RERANK_MODEL=""
+ORCH_RERANK_URL=""
+ORCH_RERANK_APIKEY=""
+ORCH_A2AT_MODEL=""
+ORCH_A2AT_BASE_URL=""
+ORCH_A2AT_APIKEY=""
 LLM_VALIDATE="false"
 REGISTRY_SIGNATURE_VALIDATION_ENABLED="false"
 START_AGENTS_SERVER="false"
 
 if [ -n "$CONFIG_FILE" ]; then
     [ -r "$CONFIG_FILE" ] || { log_error "Config file not readable: $CONFIG_FILE"; exit 2; }
+    validate_config_permissions "$CONFIG_FILE" || exit 2
     load_config "$CONFIG_FILE"
 fi
+unexport_llm_secret_env
+validate_llm_mode || exit 2
 
 # --- Normalize booleans (config values are free-text strings) -----------------
 normalize_bool() {
@@ -204,8 +246,33 @@ CRANE=""
 
 if [ -z "$KUBECTL" ]; then log_error "kubectl not found (bundled or PATH)"; exit 1; fi
 if [ -z "$HELM" ]; then log_error "helm not found (bundled or PATH)"; exit 1; fi
+# Shared llm_contract/preflight/retire calls must use the same resolved
+# kubectl binary (the bundle's bundled kubectl may be the only one on PATH).
+export KUBECTL_BIN="$KUBECTL"
 log_info "kubectl: $KUBECTL"
 log_info "helm:    $HELM"
+log_info "kubectl (shared contract): $KUBECTL_BIN"
+
+EXISTING_RELEASE="false"
+if "$HELM" status openan -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
+    EXISTING_RELEASE="true"
+fi
+
+prompt_llm_optional() {
+    local label="$1" model_var="$2" url_var="$3" key_var="$4"
+    local model url key
+    model="$(ask_input "  ${label} model (empty = skip)" "${!model_var}")"
+    printf -v "$model_var" '%s' "$model"
+    if [ -n "$model" ]; then
+        url="$(ask_input "  ${label} URL" "${!url_var}")"
+        printf -v "$url_var" '%s' "$url"
+        key="$(ask_input_secret "  ${label} API key" "${!key_var}")"
+        printf -v "$key_var" '%s' "$key"
+    else
+        printf -v "$url_var" '%s' ""
+        printf -v "$key_var" '%s' ""
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # 1. Configuration
@@ -220,6 +287,11 @@ if [ "$ASSUME_YES" != "true" ] && [ -z "$CONFIG_FILE" ]; then
         fi
     }
     K8S_NAMESPACE="$(ask_input "  Kubernetes namespace" "$K8S_NAMESPACE")"
+    if "$HELM" status openan -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
+        EXISTING_RELEASE="true"
+    else
+        EXISTING_RELEASE="false"
+    fi
     INSTALL_METALLB="$(prompt_bool "$INSTALL_METALLB" "  Install MetalLB for LoadBalancer?")"
     if [ "$INSTALL_METALLB" = "true" ]; then
         METALLB_POOL="$(ask_input "  MetalLB IP pool (e.g. 192.168.1.200-192.168.1.250)" "$METALLB_POOL")"
@@ -250,21 +322,57 @@ if [ "$ASSUME_YES" != "true" ] && [ -z "$CONFIG_FILE" ]; then
     done
     DB_TYPE="$(ask_choice "  Database backend:" $DB_MENU)"
     DB_PASSWORD="$(ask_input_secret "  Database password (8+ characters)" "")"
-    REGISTRY_CHAT_MODEL="$(ask_input "  Registry Center chat model" "$REGISTRY_CHAT_MODEL")"
-    REGISTRY_CHAT_URL="$(ask_input "  Registry Center chat URL" "$REGISTRY_CHAT_URL")"
-    if [ -n "$REGISTRY_CHAT_URL" ]; then
-        REGISTRY_CHAT_APIKEY="$(ask_input_secret "  Registry Center API key" "")"
-    fi
-    ORCH_CHAT_MODEL="$(ask_input "  Orchestration Center chat model" "$ORCH_CHAT_MODEL")"
-    ORCH_CHAT_URL="$(ask_input "  Orchestration Center chat URL" "$ORCH_CHAT_URL")"
-    if [ -n "$ORCH_CHAT_URL" ]; then
-        ORCH_CHAT_APIKEY="$(ask_input_secret "  Orchestration Center API key" "")"
+    _llm_mode_default="${LLM_MODE:-}"
+    case "$_llm_mode_default" in
+        configure|keep|clear) : ;;
+        *)
+            if [ "$EXISTING_RELEASE" = "true" ]; then
+                _llm_mode_default="keep"
+            else
+                _llm_mode_default="configure"
+            fi
+            ;;
+    esac
+    case "$_llm_mode_default" in
+        keep)
+            LLM_MODE="$(ask_choice "  LLM configuration (Configure / Keep / Clear):" "keep" "configure" "clear")"
+            ;;
+        clear)
+            LLM_MODE="$(ask_choice "  LLM configuration (Configure / Keep / Clear):" "clear" "configure" "keep")"
+            ;;
+        *)
+            LLM_MODE="$(ask_choice "  LLM configuration (Configure / Keep / Clear):" "configure" "keep" "clear")"
+            ;;
+    esac
+    if [ "$LLM_MODE" = "configure" ]; then
+        REGISTRY_CHAT_MODEL="$(ask_input "  Registry Center chat model" "$REGISTRY_CHAT_MODEL")"
+        REGISTRY_CHAT_URL="$(ask_input "  Registry Center chat URL" "$REGISTRY_CHAT_URL")"
+        if [ -n "$REGISTRY_CHAT_URL" ]; then
+            REGISTRY_CHAT_APIKEY="$(ask_input_secret "  Registry Center API key" "")"
+        fi
+        prompt_llm_optional "Registry Center embed" REGISTRY_EMBED_MODEL REGISTRY_EMBED_URL REGISTRY_EMBED_APIKEY
+        prompt_llm_optional "Registry Center rerank" REGISTRY_RERANK_MODEL REGISTRY_RERANK_URL REGISTRY_RERANK_APIKEY
+        ORCH_CHAT_MODEL="$(ask_input "  Orchestration Center chat model" "$ORCH_CHAT_MODEL")"
+        ORCH_CHAT_URL="$(ask_input "  Orchestration Center chat URL" "$ORCH_CHAT_URL")"
+        if [ -n "$ORCH_CHAT_URL" ]; then
+            ORCH_CHAT_APIKEY="$(ask_input_secret "  Orchestration Center API key" "")"
+        fi
+        prompt_llm_optional "Orchestration Center embed" ORCH_EMBED_MODEL ORCH_EMBED_URL ORCH_EMBED_APIKEY
+        prompt_llm_optional "Orchestration Center rerank" ORCH_RERANK_MODEL ORCH_RERANK_URL ORCH_RERANK_APIKEY
+        prompt_llm_optional "Orchestration Center A2AT" ORCH_A2AT_MODEL ORCH_A2AT_BASE_URL ORCH_A2AT_APIKEY
+    elif [ "$LLM_MODE" = "keep" ]; then
+        log_info "Keeping the existing release's LLM configuration"
+    else
+        log_info "Clearing LLM configuration; the Chart placeholder models will be rendered"
     fi
     LLM_VALIDATE="$(prompt_bool "$LLM_VALIDATE" "  Validate LLM connectivity now?")"
     FRONTEND_TYPE="$(ask_choice "  Frontend:" "portal" "workflow-designer")"
     OC_ADMIN_PASSWORD="$(ask_input_secret "  OC admin password (portal login)" "$OC_ADMIN_PASSWORD")"
     START_AGENTS_SERVER="$(prompt_bool "$START_AGENTS_SERVER" "  Start the sample agents server in orchestration-center?")"
 fi
+# Interactive answers/parent env may carry exported secret variables; strip the
+# export attribute so only run_llm_helper's scoped invocation sees them.
+unexport_llm_secret_env
 
 if [ -z "$OC_ADMIN_PASSWORD" ]; then
     log_error "OC_ADMIN_PASSWORD is required: OC seeds its 'admin' account (portal login) from it and refuses to start over HTTP without a credential."
@@ -305,7 +413,10 @@ if [ "$SKIP_CHECK" != "true" ]; then
         RC_TLS_SECRET OC_TLS_SECRET INGRESS_CLIENT_SECRET REGISTRY_CLIENT_SECRET \
         STORAGE_MODE STORAGE_CLASS STORAGE_SIZE HOSTPATH STORAGE_NODE \
         DB_TYPE DB_HOST DB_PORT DB_BUNDLED \
-        FRONTEND_TYPE OC_ADMIN_PASSWORD REGISTRY_CHAT_URL LLM_VALIDATE
+        FRONTEND_TYPE OC_ADMIN_PASSWORD \
+        REGISTRY_CHAT_URL REGISTRY_EMBED_URL REGISTRY_RERANK_URL \
+        ORCH_CHAT_URL ORCH_EMBED_URL ORCH_RERANK_URL ORCH_A2AT_BASE_URL \
+        LLM_VALIDATE
     check_args=()
     [ -n "$CONFIG_FILE" ] && check_args+=(--config "$CONFIG_FILE")
     if ! "$SCRIPT_DIR/check-env.sh" "${check_args[@]}"; then
@@ -313,6 +424,9 @@ if [ "$SKIP_CHECK" != "true" ]; then
         log_error "or pass --skip-check to proceed at your own risk."
         exit 1
     fi
+    # check-env.sh needed OC_ADMIN_PASSWORD from the environment; strip the
+    # export attribute again so later child processes do not inherit it.
+    unexport_llm_secret_env
 else
     log_warn "Skipping environment check (--skip-check)"
 fi
@@ -340,8 +454,10 @@ REF_TAG()  { echo "${1##*:}"; }
 # a plain install, an existing release is upgraded in place with the
 # regenerated values file. PVCs and Helm history are preserved.
 RELEASE_ACTION="install"
+EXISTING_RELEASE="false"
 if "$HELM" status openan -n "$K8S_NAMESPACE" >/dev/null 2>&1; then
     RELEASE_ACTION="upgrade"
+    EXISTING_RELEASE="true"
 fi
 
 echo ""
@@ -376,6 +492,7 @@ else
     echo "  Frontend image:   $WORKFLOW_DESIGNER_IMAGE"
 fi
 echo "  Sample agents:    $START_AGENTS_SERVER"
+echo "  LLM mode:         ${LLM_MODE:-auto}"
 if [ "$RELEASE_ACTION" = "upgrade" ]; then
     echo "  Deploy mode:      upgrade — existing release 'openan' is upgraded in place"
 fi
@@ -391,7 +508,278 @@ fi
 save_config "$BUNDLE_DIR/config.env"
 
 # ---------------------------------------------------------------------------
-# 4. Private registry (in-cluster)
+# 4. Values generation and pre-mutation gates (no cluster mutations yet)
+# ---------------------------------------------------------------------------
+TLS_MODE="off"
+TLS_REGISTRY_CLIENT_GENERATED="false"
+if [ "$HTTPS_ENABLED" = "true" ]; then
+    if [ -n "$RC_TLS_SECRET" ] || [ -n "$OC_TLS_SECRET" ] || [ -n "$INGRESS_CLIENT_SECRET" ]; then
+        if [ -z "$RC_TLS_SECRET" ] || [ -z "$OC_TLS_SECRET" ] || [ -z "$INGRESS_CLIENT_SECRET" ]; then
+            log_error "Existing TLS mode requires RC_TLS_SECRET, OC_TLS_SECRET and INGRESS_CLIENT_SECRET together"
+            exit 1
+        fi
+        TLS_MODE="existing"
+        log_info "Using operator-provided TLS Secrets: $RC_TLS_SECRET / $OC_TLS_SECRET / $INGRESS_CLIENT_SECRET"
+    else
+        TLS_MODE="generate"
+        RC_TLS_SECRET="openan-rc-tls"
+        OC_TLS_SECRET="openan-oc-tls"
+        INGRESS_CLIENT_SECRET="openan-ingress-client"
+        if [ -z "$REGISTRY_CLIENT_SECRET" ]; then
+            REGISTRY_CLIENT_SECRET="openan-registry-client"
+            TLS_REGISTRY_CLIENT_GENERATED="true"
+        fi
+        if [ -n "$INGRESS_HOST" ]; then
+            PUBLIC_TLS_SECRET="openan-public-tls"
+        else
+            PUBLIC_TLS_SECRET=""
+        fi
+    fi
+fi
+
+# API keys/model URLs reach the Python helper through the process environment
+# only, scoped to the helper invocation (never globally exported, argv or logs).
+run_llm_helper() {
+    (
+        REGISTRY_CHAT_MODEL="${REGISTRY_CHAT_MODEL:-}" \
+        REGISTRY_CHAT_URL="${REGISTRY_CHAT_URL:-}" \
+        REGISTRY_CHAT_APIKEY="${REGISTRY_CHAT_APIKEY:-}" \
+        REGISTRY_EMBED_MODEL="${REGISTRY_EMBED_MODEL:-}" \
+        REGISTRY_EMBED_URL="${REGISTRY_EMBED_URL:-}" \
+        REGISTRY_EMBED_APIKEY="${REGISTRY_EMBED_APIKEY:-}" \
+        REGISTRY_RERANK_MODEL="${REGISTRY_RERANK_MODEL:-}" \
+        REGISTRY_RERANK_URL="${REGISTRY_RERANK_URL:-}" \
+        REGISTRY_RERANK_APIKEY="${REGISTRY_RERANK_APIKEY:-}" \
+        ORCH_CHAT_MODEL="${ORCH_CHAT_MODEL:-}" \
+        ORCH_CHAT_URL="${ORCH_CHAT_URL:-}" \
+        ORCH_CHAT_APIKEY="${ORCH_CHAT_APIKEY:-}" \
+        ORCH_EMBED_MODEL="${ORCH_EMBED_MODEL:-}" \
+        ORCH_EMBED_URL="${ORCH_EMBED_URL:-}" \
+        ORCH_EMBED_APIKEY="${ORCH_EMBED_APIKEY:-}" \
+        ORCH_RERANK_MODEL="${ORCH_RERANK_MODEL:-}" \
+        ORCH_RERANK_URL="${ORCH_RERANK_URL:-}" \
+        ORCH_RERANK_APIKEY="${ORCH_RERANK_APIKEY:-}" \
+        ORCH_A2AT_MODEL="${ORCH_A2AT_MODEL:-}" \
+        ORCH_A2AT_BASE_URL="${ORCH_A2AT_BASE_URL:-}" \
+        ORCH_A2AT_APIKEY="${ORCH_A2AT_APIKEY:-}" \
+        LLM_HANDOFF_FILE="${LLM_HANDOFF_FILE:-}" \
+        python3 "$LLM_INSTALL" "$@"
+    )
+}
+
+# emit_db_storage — database.storage block for the bundled backend (the
+# hostPath default follows the backend: postgres keeps HOSTPATH, mysql swaps
+# the postgres default for the mysql one).
+emit_db_storage() {
+    echo "  storage:"
+    echo "    size: ${STORAGE_SIZE}"
+    if [ "$STORAGE_MODE" = "sc" ] || { [ "$STORAGE_MODE" = "auto" ] && [ -n "$STORAGE_CLASS" ]; }; then
+        echo "    storageClassName: \"${STORAGE_CLASS}\""
+    fi
+    if [ "$STORAGE_MODE" = "hostpath" ] || [ "$STORAGE_MODE" = "auto" ]; then
+        # Distinct storageClassName per PV/PVC pair prevents cross-binding
+        # (e.g. the OC runtime PVC claiming the MySQL PV).
+        echo "    createStorageClass: true"
+        echo "    storageClassName: openan-local"
+        echo "    createPV: true"
+        echo "    useHostPath: true"
+        local hp="${HOSTPATH}"
+        if [ "$DB_TYPE" = "mysql" ] && [ "$hp" = "/data/openan-postgres" ]; then
+            hp="/data/openan-mysql"
+        fi
+        echo "    hostPath: \"${hp}\""
+        echo "    nodeName: ${STORAGE_NODE}"
+    fi
+}
+
+BASE_VALUES="$(mktemp "${TMPDIR:-/tmp}/openan-base-values.XXXXXX.yaml")"
+LLM_STATE="$(mktemp "${TMPDIR:-/tmp}/openan-llm-state.XXXXXX.json")"
+chmod 600 "$BASE_VALUES" "$LLM_STATE"
+VALUES="$BUNDLE_DIR/config.values.yaml"
+cleanup_llm_tmp() {
+    rm -f "$BASE_VALUES" "$LLM_STATE"
+}
+trap cleanup_llm_tmp EXIT
+
+# Non-LLM values stay generation-compatible with the historical installer;
+# llm_install.py parses this restricted YAML, merges the canonical LLM plan
+# (shared llm_contract.serialize_values) and writes the final JSON values.
+(umask 077
+{
+    echo "namespace: ${K8S_NAMESPACE}"
+    echo "database:"
+    echo "  type: ${DB_TYPE}"
+    echo "  existingSecret: openan-db-credentials"
+    if [ "$DB_BUNDLED" = "true" ]; then
+        emit_db_storage
+        DB_BUNDLE_IMAGE="$(bundled_db_field "$DB_TYPE" bundleImage)"
+        DB_IMAGE_OVERRIDE=""
+        [ "$DB_TYPE" = "postgresql" ] && DB_IMAGE_OVERRIDE="$POSTGRES_IMAGE"
+        [ "$DB_TYPE" = "mysql" ] && DB_IMAGE_OVERRIDE="$MYSQL_IMAGE"
+        [ -n "$DB_IMAGE_OVERRIDE" ] || DB_IMAGE_OVERRIDE="$DB_BUNDLE_IMAGE"
+        [ -n "$DB_IMAGE_OVERRIDE" ] || {
+            log_error "no bundleImage descriptor for bundled type '${DB_TYPE}' — the bundle is broken"
+            exit 2
+        }
+        echo "  backends:"
+        echo "    ${DB_TYPE}:"
+        echo "      image: \"${REG_HOST}/${DB_IMAGE_OVERRIDE}\""
+    else
+        echo "  host: \"${DB_HOST}\""
+        echo "  port: ${DB_PORT}"
+        echo "  passwordKey: password"
+    fi
+    echo "https:"
+    echo "  enabled: ${HTTPS_ENABLED}"
+    echo "  verifyClient: ${HTTPS_VERIFY_CLIENT}"
+    echo "registry:"
+    echo "  enabled: true"
+    echo "  replicas: 2"
+    echo "  signatureValidationEnabled: ${REGISTRY_SIGNATURE_VALIDATION_ENABLED}"
+    echo "  image:"
+    echo "    repository: ${REG_HOST}/$(REF_REPO "$REGISTRY_CENTER_IMAGE")"
+    echo "    tag: $(REF_TAG "$REGISTRY_CENTER_IMAGE")"
+    echo "    pullPolicy: IfNotPresent"
+    if [ "$HTTPS_ENABLED" = "true" ]; then
+        echo "  tls:"
+        echo "    mode: secret"
+        echo "    existingSecret: \"${RC_TLS_SECRET}\""
+        echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
+    else
+        # Explicit off: without this the chart default (tls.mode: auto)
+        # generates and mounts a certificate nobody uses (issue #68).
+        echo "  tls:"
+        echo "    mode: off"
+    fi
+    echo "orchestration:"
+    echo "  enabled: true"
+    echo "  replicas: 1"
+    echo "  image:"
+    echo "    repository: ${REG_HOST}/$(REF_REPO "$ORCHESTRATION_CENTER_IMAGE")"
+    echo "    tag: $(REF_TAG "$ORCHESTRATION_CENTER_IMAGE")"
+    echo "    pullPolicy: IfNotPresent"
+    echo "  admin:"
+    echo "    existingSecret: openan-admin"
+    if [ "$HTTPS_ENABLED" = "true" ]; then
+        echo "  tls:"
+        echo "    mode: secret"
+        echo "    existingSecret: \"${OC_TLS_SECRET}\""
+        echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
+        if [ -n "$REGISTRY_CLIENT_SECRET" ]; then
+            echo "  clientVerifyServer: true"
+            echo "  registryClientSecret: \"${REGISTRY_CLIENT_SECRET}\""
+        else
+            echo "  clientVerifyServer: false"
+        fi
+    else
+        echo "  tls:"
+        echo "    mode: off"
+    fi
+    # Runtime PVC storage: same fallback pattern as the database
+    OC_PERSISTENCE_OPEN=false
+    if [ "$STORAGE_MODE" = "sc" ] || { [ "$STORAGE_MODE" = "auto" ] && [ -n "$STORAGE_CLASS" ]; }; then
+        echo "  persistence:"
+        echo "    storageClassName: \"${STORAGE_CLASS}\""
+        OC_PERSISTENCE_OPEN=true
+    fi
+    if [ "$STORAGE_MODE" = "hostpath" ] || [ "$STORAGE_MODE" = "auto" ]; then
+        if [ "$OC_PERSISTENCE_OPEN" = "false" ]; then
+            echo "  persistence:"
+            OC_PERSISTENCE_OPEN=true
+        fi
+        echo "    storageClassName: openan-oc-runtime"
+        echo "    createPV: true"
+        echo "    useHostPath: true"
+        echo "    hostPath: \"/data/openan-orchestration-runtime\""
+        echo "    nodeName: ${STORAGE_NODE}"
+    fi
+    echo "frontend:"
+    echo "  enabled: true"
+    echo "  type: ${FRONTEND_TYPE}"
+    echo "  replicas: 2"
+    echo "  image:"
+    if [ "$FRONTEND_TYPE" = "portal" ]; then
+        echo "    repository: ${REG_HOST}/$(REF_REPO "$PORTAL_IMAGE")"
+        echo "    tag: $(REF_TAG "$PORTAL_IMAGE")"
+    else
+        echo "    repository: ${REG_HOST}/$(REF_REPO "$WORKFLOW_DESIGNER_IMAGE")"
+        echo "    tag: $(REF_TAG "$WORKFLOW_DESIGNER_IMAGE")"
+    fi
+    echo "    pullPolicy: IfNotPresent"
+    if [ "$HTTPS_ENABLED" = "true" ] && [ -n "$INGRESS_CLIENT_SECRET" ]; then
+        echo "  backendTlsSecret: \"${INGRESS_CLIENT_SECRET}\""
+    fi
+    echo "ingress:"
+    echo "  enabled: true"
+    echo "  className: nginx"
+    echo "  host: \"${INGRESS_HOST}\""
+    if [ "$HTTPS_ENABLED" = "true" ]; then
+        echo "  backendVerifyServer: true"
+        if [ -n "$INGRESS_HOST" ] && [ -n "$PUBLIC_TLS_SECRET" ]; then
+            echo "  tls:"
+            echo "    enabled: true"
+            echo "    secretName: \"${PUBLIC_TLS_SECRET}\""
+        fi
+    fi
+} >"$BASE_VALUES"
+)
+chmod 600 "$BASE_VALUES"
+
+# Generate full values, run real Helm lint+template and ownership preflight
+# before any Secret, namespace or release resource is created or modified.
+# lib/llm_install.py drives the shared llm_contract module: plan_components /
+# placeholder_plan_components, serialize_values, validate_helm_render,
+# preflight_chart_configmap, preflight_secret_absent_or_owned and
+# create_owned_secret; old revisions are retired via llm_contract.py retire.
+log_info "Generating values and running Helm/ownership gates..."
+GATE_ARGS=(generate-values
+    --base-values "$BASE_VALUES"
+    --output "$VALUES"
+    --state "$LLM_STATE"
+    --namespace "$K8S_NAMESPACE"
+    --chart "$BUNDLE_DIR/chart"
+    --helm-bin "$HELM"
+    --mode "${LLM_MODE:-}"
+    --release openan
+    --installer offline
+    --ordinary-secret openan-db-credentials
+    --ordinary-secret openan-admin)
+if [ "$HTTPS_ENABLED" = "true" ] && [ "$TLS_MODE" = "generate" ]; then
+    GATE_ARGS+=(--ordinary-secret "$RC_TLS_SECRET" --ordinary-secret "$OC_TLS_SECRET" --ordinary-secret "$INGRESS_CLIENT_SECRET")
+    if [ "$TLS_REGISTRY_CLIENT_GENERATED" = "true" ]; then
+        GATE_ARGS+=(--ordinary-secret "$REGISTRY_CLIENT_SECRET")
+    fi
+    [ -n "$PUBLIC_TLS_SECRET" ] && GATE_ARGS+=(--ordinary-secret "$PUBLIC_TLS_SECRET")
+fi
+if [ -n "$LLM_HANDOFF_FILE" ]; then
+    GATE_ARGS+=(--llm-handoff "$LLM_HANDOFF_FILE")
+fi
+# With --mode empty, llm_install.py resolves legacy compatibility: any LLM
+# model field non-empty => configure; none provided on a fresh cluster =>
+# clear (Chart placeholders); none provided with an existing release => keep.
+if [ "$EXISTING_RELEASE" = "true" ]; then
+    # helm get values openan -n <ns> -o json is piped straight into the helper;
+    # sanitization happens in memory (no raw secret-bearing temp file).
+    GATE_ARGS+=(--existing-release --previous-stdin)
+    if ! "$HELM" get values openan -n "$K8S_NAMESPACE" -o json \
+            | run_llm_helper "${GATE_ARGS[@]}"; then
+        log_error "LLM values generation/Helm validation/ownership preflight failed; no cluster resources were changed."
+        exit 1
+    fi
+else
+    if ! run_llm_helper "${GATE_ARGS[@]}"; then
+        log_error "LLM values generation/Helm validation/ownership preflight failed; no cluster resources were changed."
+        exit 1
+    fi
+fi
+
+# Namespace creation is the first mutation and happens only after all gates.
+if ! "$KUBECTL" get namespace "$K8S_NAMESPACE" >/dev/null 2>&1; then
+    "$KUBECTL" create namespace "$K8S_NAMESPACE"
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Private registry (in-cluster)
 # ---------------------------------------------------------------------------
 log_step "[4/7] Private registry"
 
@@ -589,32 +977,48 @@ fi
 # ---------------------------------------------------------------------------
 log_step "[6/7] Deploying OpenAN"
 
+# Revisioned LLM Secrets are created by the shared contract over kubectl stdin
+# (secret_document + create_owned_secret; no replace/delete, old revisions stay).
+log_info "Ensuring revisioned LLM Secrets..."
+if ! run_llm_helper create-secrets --state "$LLM_STATE" --namespace "$K8S_NAMESPACE"; then
+    log_error "Failed to create revisioned LLM Secrets; existing release resources were not modified."
+    exit 1
+fi
+
 # --- TLS certificates (HTTPS default) ----------------------------------------
 # generate: tool/gen_certs_offline.py (openssl) + installer-created Secrets
 # existing: operator-provided Secrets (all three names required)
 create_secret_from_files() {
-    local name="$1"; shift
+    local name="$1" type="${2:-Opaque}"
+    shift 2
     if "$KUBECTL" -n "$K8S_NAMESPACE" get secret "$name" >/dev/null 2>&1; then
         log_info "TLS Secret $name already exists, reusing"
         return 0
     fi
-    local args=() pair
-    for pair in "$@"; do args+=(--from-file="$pair"); done
-    "$KUBECTL" -n "$K8S_NAMESPACE" create secret generic "$name" "${args[@]}" \
-        && "$KUBECTL" -n "$K8S_NAMESPACE" label secret "$name" openan-offline-installer=true >/dev/null
+    printf '%s\n' "$@" | python3 -c '
+import base64, json, sys
+data = {}
+for line in sys.stdin:
+    key, sep, path = line.rstrip("\n").partition("=")
+    if sep and key:
+        with open(path, "rb") as handle:
+            data[key] = base64.b64encode(handle.read()).decode()
+document = {
+    "apiVersion": "v1", "kind": "Secret", "type": sys.argv[3],
+    "metadata": {
+        "namespace": sys.argv[1], "name": sys.argv[2],
+        "labels": {"app.kubernetes.io/managed-by": "openan-installer"},
+        "annotations": {"openan.kubernetes.io/installer": "offline"},
+    },
+    "data": data,
+}
+print(json.dumps(document))' "$K8S_NAMESPACE" "$name" "$type" | "$KUBECTL" create -f - >/dev/null
 }
 
 if [ "$HTTPS_ENABLED" = "true" ]; then
-    if [ -n "$RC_TLS_SECRET" ] || [ -n "$OC_TLS_SECRET" ] || [ -n "$INGRESS_CLIENT_SECRET" ]; then
-        if [ -z "$RC_TLS_SECRET" ] || [ -z "$OC_TLS_SECRET" ] || [ -z "$INGRESS_CLIENT_SECRET" ]; then
-            log_error "Existing TLS mode requires RC_TLS_SECRET, OC_TLS_SECRET and INGRESS_CLIENT_SECRET together"
-            exit 1
-        fi
+    if [ "$TLS_MODE" = "existing" ]; then
         log_info "Using operator-provided TLS Secrets: $RC_TLS_SECRET / $OC_TLS_SECRET / $INGRESS_CLIENT_SECRET"
     else
-        RC_TLS_SECRET="openan-rc-tls"
-        OC_TLS_SECRET="openan-oc-tls"
-        INGRESS_CLIENT_SECRET="openan-ingress-client"
         CERT_DIR="$BUNDLE_DIR/certs"
         GEN_ARGS=(--out "$CERT_DIR" --namespace "$K8S_NAMESPACE")
         # INGRESS_HOST may be a DNS name (SAN via --ingress-host) or a bare IP
@@ -636,36 +1040,30 @@ if [ "$HTTPS_ENABLED" = "true" ]; then
             log_error "Certificate generation failed (openssl and python3 are required)"
             exit 1
         }
-        create_secret_from_files "$RC_TLS_SECRET" \
+        create_secret_from_files "$RC_TLS_SECRET" Opaque \
             "server.cer=$CERT_DIR/registry-center/server.cer" \
             "server_key.pem=$CERT_DIR/registry-center/server_key.pem" \
             "trust.cer=$CERT_DIR/registry-center/trust.cer" \
             "cert_pwd=$CERT_DIR/registry-center/cert_pwd"
-        create_secret_from_files "$OC_TLS_SECRET" \
+        create_secret_from_files "$OC_TLS_SECRET" Opaque \
             "server.cer=$CERT_DIR/orchestration-center/server.cer" \
             "server_key.pem=$CERT_DIR/orchestration-center/server_key.pem" \
             "trust.cer=$CERT_DIR/orchestration-center/trust.cer" \
             "cert_pwd=$CERT_DIR/orchestration-center/cert_pwd"
-        create_secret_from_files "$INGRESS_CLIENT_SECRET" \
+        create_secret_from_files "$INGRESS_CLIENT_SECRET" Opaque \
             "tls.crt=$CERT_DIR/ingress-client/tls.crt" \
             "tls.key=$CERT_DIR/ingress-client/tls.key" \
             "ca.crt=$CERT_DIR/ca/ca.cer"
-        if [ -z "$REGISTRY_CLIENT_SECRET" ]; then
-            REGISTRY_CLIENT_SECRET="openan-registry-client"
-            create_secret_from_files "$REGISTRY_CLIENT_SECRET" \
+        if [ "$TLS_REGISTRY_CLIENT_GENERATED" = "true" ]; then
+            create_secret_from_files "$REGISTRY_CLIENT_SECRET" Opaque \
                 "trust.cer=$CERT_DIR/ca/ca.cer" \
                 "client.cer=$CERT_DIR/ingress-client/tls.crt" \
                 "client_key.pem=$CERT_DIR/ingress-client/tls.key"
         fi
-        if [ -n "$INGRESS_HOST" ]; then
-            PUBLIC_TLS_SECRET="openan-public-tls"
-            if "$KUBECTL" -n "$K8S_NAMESPACE" get secret "$PUBLIC_TLS_SECRET" >/dev/null 2>&1; then
-                log_info "TLS Secret $PUBLIC_TLS_SECRET already exists, reusing"
-            else
-                "$KUBECTL" -n "$K8S_NAMESPACE" create secret tls "$PUBLIC_TLS_SECRET" \
-                    --cert="$CERT_DIR/ingress/tls.crt" --key="$CERT_DIR/ingress/tls.key" \
-                    && "$KUBECTL" -n "$K8S_NAMESPACE" label secret "$PUBLIC_TLS_SECRET" openan-offline-installer=true >/dev/null
-            fi
+        if [ -n "$INGRESS_HOST" ] && [ -n "$PUBLIC_TLS_SECRET" ]; then
+            create_secret_from_files "$PUBLIC_TLS_SECRET" kubernetes.io/tls \
+                "tls.crt=$CERT_DIR/ingress/tls.crt" \
+                "tls.key=$CERT_DIR/ingress/tls.key"
         fi
         log_info "TLS Secrets ready (ingress verifies backends against the shared CA)"
     fi
@@ -685,10 +1083,15 @@ for line in sys.stdin:
     key, sep, value = line.rstrip("\n").partition("=")
     if sep and key:
         data[key] = base64.b64encode(value.encode()).decode()
-document = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
-            "metadata": {"namespace": sys.argv[1], "name": sys.argv[2],
-                         "labels": {"openan-offline-installer": "true"}},
-            "data": data}
+document = {
+    "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+    "metadata": {
+        "namespace": sys.argv[1], "name": sys.argv[2],
+        "labels": {"app.kubernetes.io/managed-by": "openan-installer"},
+        "annotations": {"openan.kubernetes.io/installer": "offline"},
+    },
+    "data": data,
+}
 print(json.dumps(document))' "$K8S_NAMESPACE" "$name" | "$KUBECTL" create -f - >/dev/null
 }
 
@@ -702,190 +1105,6 @@ create_secret_from_pairs "openan-db-credentials" \
     "password=${DB_PASSWORD}"
 create_secret_from_pairs "openan-admin" \
     "admin-password=${OC_ADMIN_PASSWORD}"
-LLM_PAIRS=()
-[ -n "$REGISTRY_CHAT_APIKEY" ] && LLM_PAIRS+=("registry-chat=${REGISTRY_CHAT_APIKEY}")
-[ -n "$ORCH_CHAT_APIKEY" ] && LLM_PAIRS+=("orch-chat=${ORCH_CHAT_APIKEY}")
-if [ ${#LLM_PAIRS[@]} -gt 0 ]; then
-    create_secret_from_pairs "openan-llm-keys" "${LLM_PAIRS[@]}"
-fi
-
-VALUES="$BUNDLE_DIR/config.values.yaml"
-
-# emit_db_storage — database.storage block for the bundled backend (the
-# hostPath default follows the backend: postgres keeps HOSTPATH, mysql swaps
-# the postgres default for the mysql one).
-emit_db_storage() {
-    echo "  storage:"
-    echo "    size: ${STORAGE_SIZE}"
-    if [ "$STORAGE_MODE" = "sc" ] || { [ "$STORAGE_MODE" = "auto" ] && [ -n "$STORAGE_CLASS" ]; }; then
-        echo "    storageClassName: \"${STORAGE_CLASS}\""
-    fi
-    if [ "$STORAGE_MODE" = "hostpath" ] || [ "$STORAGE_MODE" = "auto" ]; then
-        # Distinct storageClassName per PV/PVC pair prevents cross-binding
-        # (e.g. the OC runtime PVC claiming the MySQL PV).
-        echo "    createStorageClass: true"
-        echo "    storageClassName: openan-local"
-        echo "    createPV: true"
-        echo "    useHostPath: true"
-        local hp="${HOSTPATH}"
-        if [ "$DB_TYPE" = "mysql" ] && [ "$hp" = "/data/openan-postgres" ]; then
-            hp="/data/openan-mysql"
-        fi
-        echo "    hostPath: \"${hp}\""
-        echo "    nodeName: ${STORAGE_NODE}"
-    fi
-}
-
-(umask 077
-{
-    echo "namespace: ${K8S_NAMESPACE}"
-    echo "database:"
-    echo "  type: ${DB_TYPE}"
-    echo "  existingSecret: openan-db-credentials"
-    if [ "$DB_BUNDLED" = "true" ]; then
-        # Bundled backend: storage follows STORAGE_MODE and the image is the
-        # in-cluster-registry reference; everything else (env, probes,
-        # volumes) comes from the chart's backend descriptor. The image
-        # override is generic: bundleImage from the descriptor, with the
-        # legacy POSTGRES_IMAGE/MYSQL_IMAGE config.env knobs kept working.
-        emit_db_storage
-        DB_BUNDLE_IMAGE="$(bundled_db_field "$DB_TYPE" bundleImage)"
-        DB_IMAGE_OVERRIDE=""
-        [ "$DB_TYPE" = "postgresql" ] && DB_IMAGE_OVERRIDE="$POSTGRES_IMAGE"
-        [ "$DB_TYPE" = "mysql" ] && DB_IMAGE_OVERRIDE="$MYSQL_IMAGE"
-        [ -n "$DB_IMAGE_OVERRIDE" ] || DB_IMAGE_OVERRIDE="$DB_BUNDLE_IMAGE"
-        [ -n "$DB_IMAGE_OVERRIDE" ] || {
-            log_error "no bundleImage descriptor for bundled type '${DB_TYPE}' — the bundle is broken"
-            exit 2
-        }
-        echo "  backends:"
-        echo "    ${DB_TYPE}:"
-        echo "      image: \"${REG_HOST}/${DB_IMAGE_OVERRIDE}\""
-    else
-        # External backend: no workload or storage; host/port explicit and
-        # the credential read from the generic 'password' key.
-        echo "  host: \"${DB_HOST}\""
-        echo "  port: ${DB_PORT}"
-        echo "  passwordKey: password"
-    fi
-    echo "https:"
-    echo "  enabled: ${HTTPS_ENABLED}"
-    echo "  verifyClient: ${HTTPS_VERIFY_CLIENT}"
-    echo "registry:"
-    echo "  enabled: true"
-    echo "  replicas: 2"
-    echo "  signatureValidationEnabled: ${REGISTRY_SIGNATURE_VALIDATION_ENABLED}"
-    echo "  image:"
-    echo "    repository: ${REG_HOST}/$(REF_REPO "$REGISTRY_CENTER_IMAGE")"
-    echo "    tag: $(REF_TAG "$REGISTRY_CENTER_IMAGE")"
-    echo "    pullPolicy: IfNotPresent"
-     if [ "$HTTPS_ENABLED" = "true" ]; then
-         echo "  tls:"
-         echo "    mode: secret"
-         echo "    existingSecret: \"${RC_TLS_SECRET}\""
-         echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
-     else
-         # Explicit off: without this the chart default (tls.mode: auto)
-         # generates and mounts a certificate nobody uses (issue #68).
-         echo "  tls:"
-         echo "    mode: off"
-     fi
-    if [ -n "$REGISTRY_CHAT_MODEL" ]; then
-        echo "  llm:"
-        echo "    chat:"
-        echo "      model: \"${REGISTRY_CHAT_MODEL}\""
-        echo "      url: \"${REGISTRY_CHAT_URL}\""
-        if [ -n "$REGISTRY_CHAT_APIKEY" ]; then
-            echo "      existingSecret: openan-llm-keys"
-            echo "      existingSecretKey: registry-chat"
-        fi
-    fi
-    echo "orchestration:"
-    echo "  enabled: true"
-    echo "  replicas: 1"
-    echo "  image:"
-    echo "    repository: ${REG_HOST}/$(REF_REPO "$ORCHESTRATION_CENTER_IMAGE")"
-    echo "    tag: $(REF_TAG "$ORCHESTRATION_CENTER_IMAGE")"
-    echo "    pullPolicy: IfNotPresent"
-    echo "  admin:"
-    echo "    existingSecret: openan-admin"
-     if [ "$HTTPS_ENABLED" = "true" ]; then
-         echo "  tls:"
-         echo "    mode: secret"
-         echo "    existingSecret: \"${OC_TLS_SECRET}\""
-         echo "  ingressClientSecret: \"${INGRESS_CLIENT_SECRET}\""
-         if [ -n "$REGISTRY_CLIENT_SECRET" ]; then
-             echo "  clientVerifyServer: true"
-             echo "  registryClientSecret: \"${REGISTRY_CLIENT_SECRET}\""
-         else
-             echo "  clientVerifyServer: false"
-         fi
-     else
-         echo "  tls:"
-         echo "    mode: off"
-     fi
-    if [ -n "$ORCH_CHAT_MODEL" ]; then
-        echo "  llm:"
-        echo "    chat:"
-        echo "      model: \"${ORCH_CHAT_MODEL}\""
-        echo "      url: \"${ORCH_CHAT_URL}\""
-        if [ -n "$ORCH_CHAT_APIKEY" ]; then
-            echo "      existingSecret: openan-llm-keys"
-            echo "      existingSecretKey: orch-chat"
-        fi
-    fi
-    # Runtime PVC storage: same fallback pattern as the database
-    OC_PERSISTENCE_OPEN=false
-    if [ "$STORAGE_MODE" = "sc" ] || { [ "$STORAGE_MODE" = "auto" ] && [ -n "$STORAGE_CLASS" ]; }; then
-        echo "  persistence:"
-        echo "    storageClassName: \"${STORAGE_CLASS}\""
-        OC_PERSISTENCE_OPEN=true
-    fi
-    if [ "$STORAGE_MODE" = "hostpath" ] || [ "$STORAGE_MODE" = "auto" ]; then
-        if [ "$OC_PERSISTENCE_OPEN" = "false" ]; then
-            echo "  persistence:"
-            OC_PERSISTENCE_OPEN=true
-        fi
-        # Distinct class from the database: prevents cross-binding
-        echo "    storageClassName: openan-oc-runtime"
-        echo "    createPV: true"
-        echo "    useHostPath: true"
-        echo "    hostPath: \"/data/openan-orchestration-runtime\""
-        echo "    nodeName: ${STORAGE_NODE}"
-    fi
-    echo "frontend:"
-    echo "  enabled: true"
-    echo "  type: ${FRONTEND_TYPE}"
-    echo "  replicas: 2"
-    echo "  image:"
-    if [ "$FRONTEND_TYPE" = "portal" ]; then
-        echo "    repository: ${REG_HOST}/$(REF_REPO "$PORTAL_IMAGE")"
-        echo "    tag: $(REF_TAG "$PORTAL_IMAGE")"
-    else
-        echo "    repository: ${REG_HOST}/$(REF_REPO "$WORKFLOW_DESIGNER_IMAGE")"
-        echo "    tag: $(REF_TAG "$WORKFLOW_DESIGNER_IMAGE")"
-    fi
-    echo "    pullPolicy: IfNotPresent"
-    # Frontend nginx backend TLS: same material as the ingress client
-    # (verify backend certs, present client cert for mTLS backends).
-    if [ "$HTTPS_ENABLED" = "true" ] && [ -n "$INGRESS_CLIENT_SECRET" ]; then
-        echo "  backendTlsSecret: \"${INGRESS_CLIENT_SECRET}\""
-    fi
-    echo "ingress:"
-    echo "  enabled: true"
-    echo "  className: nginx"
-    echo "  host: \"${INGRESS_HOST}\""
-    if [ "$HTTPS_ENABLED" = "true" ]; then
-        echo "  backendVerifyServer: true"
-        if [ -n "$INGRESS_HOST" ] && [ -n "$PUBLIC_TLS_SECRET" ]; then
-            echo "  tls:"
-            echo "    enabled: true"
-            echo "    secretName: \"${PUBLIC_TLS_SECRET}\""
-        fi
-    fi
-} >"$VALUES"
-)
-chmod 600 "$VALUES"
 
 # helm upgrade --install is idempotent: plain install on a fresh cluster,
 # in-place upgrade when the release exists. Revision history is kept, so
@@ -893,8 +1112,13 @@ chmod 600 "$VALUES"
 if [ "$RELEASE_ACTION" = "upgrade" ]; then
     log_info "Existing Helm release 'openan' found — upgrading in place"
     log_warn "Existing Secrets are reused, not rotated: changing DB_PASSWORD /"
-    log_warn "OC_ADMIN_PASSWORD / LLM keys in config.env does not update them."
-    log_warn "To rotate a credential, delete its Secret first and re-run, e.g.:"
+    log_warn "OC_ADMIN_PASSWORD in config.env does not update them."
+    log_warn "LLM_MODE=configure creates new revisioned LLM Secrets; keep reuses current LLM values;"
+    log_warn "clear renders Chart placeholders. Do not delete LLM Secrets to rotate them."
+    log_warn "Superseded revisioned LLM Secrets stay deprecated for helm rollback;"
+    log_warn "physical cleanup is explicit and disables rollback to cleaned revisions:"
+    log_warn "  KUBECTL_BIN=\"$KUBECTL\" python3 $LLM_CONTRACT cleanup --namespace $K8S_NAMESPACE --release openan --installer offline --dry-run"
+    log_warn "To rotate a non-LLM credential, delete its Secret first and re-run, e.g.:"
     log_warn "  kubectl -n $K8S_NAMESPACE delete secret openan-db-credentials"
 fi
 
@@ -903,6 +1127,25 @@ if ! "$HELM" upgrade --install openan "$BUNDLE_DIR/chart" \
     -f "$VALUES"; then
     log_error "helm $RELEASE_ACTION failed"
     exit 1
+fi
+
+# Mark superseded revisioned LLM Secrets deprecated after a successful upgrade.
+# Warning-only: the new release is already running and old resources are kept
+# for rollback; nothing is deleted here.
+if ! python3 "$LLM_CONTRACT" retire \
+        --namespace "$K8S_NAMESPACE" --release openan \
+        --values "$VALUES" --installer offline; then
+    log_warn "LLM Secret retirement failed; inspect old revisioned LLM Secrets in namespace $K8S_NAMESPACE"
+else
+    log_info "Old revisioned LLM Secrets stay deprecated for helm rollback; explicit cleanup deletes them and disables rollback to cleaned revisions."
+fi
+
+# A successful upgrade makes current Helm values canonical. Do not keep a
+# stale migration handoff persisted in config.env for future reruns.
+if [ -n "$LLM_HANDOFF_FILE" ]; then
+    log_warn "Clearing persisted LLM_HANDOFF_FILE from $BUNDLE_DIR/config.env after successful upgrade; current Helm values are now canonical."
+    LLM_HANDOFF_FILE=""
+    save_config "$BUNDLE_DIR/config.env"
 fi
 
 # ---------------------------------------------------------------------------

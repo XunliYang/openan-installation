@@ -54,7 +54,11 @@ Usage: ./uninstall.sh [OPTIONS]
 Must match the --release/--namespace used by install.sh. The uninstaller
 detects Helm release, namespace, PVCs, OpenAN PVs (labels, claim bindings
 and local-fallback names), the openan-local StorageClass, MetalLB config and
-hostPath data, and asks before removing anything.
+hostPath data, and asks before removing anything. Deprecated installer-owned
+Secrets/ConfigMaps are kept for helm rollback until explicit cleanup
+(`llm_contract.py cleanup` or `cleanup-legacy` with `--installer online`);
+cleanup deletes them and disables rollback to revisions that referenced the
+cleaned resources.
 EOF
 }
 
@@ -220,6 +224,23 @@ uninstall_helm_release() {
         log_info "Helm release not found, skipping"
     fi
     
+    return 0
+}
+
+remove_deprecated_installer_resources() {
+    log_step "Removing deprecated installer-owned Secrets/ConfigMaps..."
+    log_warn "Explicit cleanup deletes deprecated installer-owned Secrets/ConfigMaps and disables rollback to revisions that referenced them."
+    local contract="$SCRIPT_DIR/../common/llm_contract.py"
+    if command -v python3 &>/dev/null && [ -r "$contract" ]; then
+        if ! python3 "$contract" cleanup \
+                --namespace "$CONFIG_NAMESPACE" \
+                --release "$CONFIG_RELEASE_NAME" \
+                --installer online; then
+            log_warn "Deprecated installer resource cleanup reported errors; inspect remaining owned resources"
+        fi
+    else
+        log_warn "Shared llm_contract.py or python3 unavailable; skipping deprecated resource cleanup"
+    fi
     return 0
 }
 
@@ -488,6 +509,9 @@ echo ""
 
 # 1. Uninstall Helm release
 uninstall_helm_release
+
+# 1b. Remove deprecated installer-owned Secrets/ConfigMaps (e.g. legacy model ConfigMaps)
+remove_deprecated_installer_resources
 
 # 2. Remove MetalLB resources (before namespace deletion)
 if [[ " ${DETECTED_RESOURCES[*]} " =~ " metallb-pool " ]] || [[ " ${DETECTED_RESOURCES[*]} " =~ " metallb-l2 " ]]; then

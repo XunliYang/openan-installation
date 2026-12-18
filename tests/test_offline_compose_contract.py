@@ -483,7 +483,10 @@ esac
 def shell_path(path):
     if os.name != "nt":
         return str(path)
-    return subprocess.check_output([BASH, "-c", 'cygpath -u "$1"', "test", str(path)], text=True).strip()
+    return subprocess.check_output(
+        [BASH, "-c", 'cygpath -u "$1"', "test", str(path)],
+        text=True, encoding="utf-8",
+    ).strip()
 
 
 def python_shim(directory):

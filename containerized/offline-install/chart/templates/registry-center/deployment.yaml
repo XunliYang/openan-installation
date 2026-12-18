@@ -19,6 +19,10 @@ spec:
     metadata:
       labels:
         {{- include "openan.registry.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/registry-center/configmap.yaml") . | sha256sum }}
+        checksum/models: {{ include (print $.Template.BasePath "/registry-center/models.yaml") . | sha256sum }}
+        checksum/llm: {{ default "" .Values.registry.llmRevision | toString | sha256sum }}
     spec:
       # fsGroup lets kubelet chown secret volumes to group 10001, so the
       # defaultMode 0440 mounts (TLS/signing) are group-readable by the
@@ -60,44 +64,14 @@ spec:
               name: registry-center-secret
               key: db-password
           {{- end }}
-        {{- if .Values.registry.llm.chat.apiKey }}
-        - name: LLM_CHAT_API_KEY
+        {{- range $cap, $model := .Values.registry.llm }}
+        {{- if or $model.existingSecret $model.apiKey }}
+        - name: LLM_{{ upper $cap }}_API_KEY
           valueFrom:
             secretKeyRef:
-              name: registry-center-secret
-              key: llm-chat-api-key
-        {{- else if .Values.registry.llm.chat.existingSecret }}
-        - name: LLM_CHAT_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: {{ .Values.registry.llm.chat.existingSecret }}
-              key: {{ .Values.registry.llm.chat.existingSecretKey }}
+              name: {{ default "registry-center-secret" $model.existingSecret }}
+              key: {{ ternary $model.existingSecretKey (printf "llm-%s-api-key" $cap) (not (empty $model.existingSecret)) }}
         {{- end }}
-        {{- if .Values.registry.llm.embed.apiKey }}
-        - name: LLM_EMBED_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: registry-center-secret
-              key: llm-embed-api-key
-        {{- else if .Values.registry.llm.embed.existingSecret }}
-        - name: LLM_EMBED_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: {{ .Values.registry.llm.embed.existingSecret }}
-              key: {{ .Values.registry.llm.embed.existingSecretKey }}
-        {{- end }}
-        {{- if .Values.registry.llm.rerank.apiKey }}
-        - name: LLM_RERANK_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: registry-center-secret
-              key: llm-rerank-api-key
-        {{- else if .Values.registry.llm.rerank.existingSecret }}
-        - name: LLM_RERANK_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: {{ .Values.registry.llm.rerank.existingSecret }}
-              key: {{ .Values.registry.llm.rerank.existingSecretKey }}
         {{- end }}
         livenessProbe:
           httpGet:
@@ -139,7 +113,7 @@ spec:
       volumes:
       - name: models-config
         configMap:
-          name: registry-center-models
+          name: {{ default "registry-center-models" .Values.registry.modelsConfigMap }}
       {{- if and .Values.https.enabled (ne .Values.registry.tls.mode "off") }}
       - name: tls-certs
         secret:

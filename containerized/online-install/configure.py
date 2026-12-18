@@ -14,10 +14,13 @@ empty catch-all Ingress host for direct LB-IP access.
 
 Production profiles (HTTPS, host-based routing) use reviewed values (see
 example.values.yaml) and existing Secrets instead. No defaults for
-passwords, no credential arguments, no Secret overwrite.
+passwords, no credential arguments; operator-created Secrets are never
+overwritten. LLM model configuration is rendered by the chart from canonical
+values and API keys live in revisioned installer-owned Secrets.
 """
 import argparse
 import base64
+import copy
 import getpass
 import hashlib
 import hmac
@@ -30,7 +33,13 @@ import sys
 import urllib.error
 import urllib.request
 
+COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(COMMON_DIR))
+import llm_contract  # noqa: E402
+
 COMPONENTS = ("registry", "orchestration")
+INSTALLER = "online"
 
 MAX_ATTEMPTS = 3
 
@@ -40,6 +49,7 @@ def _kubectl_json(args, stdin=None):
 
 
 CHART_VALUES = Path(__file__).resolve().parent / "openan-chart" / "values.yaml"
+CHART_DIR = Path(__file__).resolve().parent / "openan-chart"
 
 # Fields of each database.backends entry the wizard needs; everything else
 # (image, probes, volumes) is consumed by the chart's generic templates.
@@ -96,55 +106,323 @@ def bundled_backends():
     return backends or dict(fallback)
 
 
-# Objects the wizard creates carry this label; a re-run adopts them
-# (recovering from an interrupted run) while operator-created objects with
-# the same name still fail fast — the offline installer's Secret contract.
-WIZARD_LABEL = "openan-online-installer"
+# Objects the wizard creates carry the unified installer ownership metadata;
+# a re-run adopts them (recovering from an interrupted run) while
+# operator-created objects with the same name fail fast.
+def _owned_by_online(metadata):
+    owner = llm_contract.classify_owner(metadata)
+    return owner.kind == "current" and owner.installer == INSTALLER
 
 
-def create_secret(namespace, name, values):
+def _is_deprecated(metadata):
+    if not isinstance(metadata, dict):
+        return False
+    annotations = metadata.get("annotations")
+    return isinstance(annotations, dict) and annotations.get(
+        llm_contract.LIFECYCLE_ANNOTATION
+    ) == llm_contract.DEPRECATED
+
+
+def create_secret(namespace, name, values, replace_owned=False):
     result = _kubectl_json(["get", "secret", name, "-n", namespace, "--ignore-not-found", "-o", "name"])
     if result.returncode:
         raise RuntimeError(f"Could not check Secret '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
+    action = "create"
+    resource_version = ""
     if result.stdout.strip():
-        owned = _kubectl_json(["get", "secret", name, "-n", namespace,
-                               "-o", f"jsonpath={{.metadata.labels.{WIZARD_LABEL}}}"])
-        if owned.returncode == 0 and owned.stdout.strip() == "true":
-            print(f"  [INFO] Secret '{name}' from a previous wizard run found — reusing the "
-                  f"previous values; entries made this run are NOT applied "
-                  f"(delete the Secret first to set new credentials)")
-            return
-        raise RuntimeError(f"Secret '{name}' already exists; use reviewed values for upgrades instead of overwriting")
+        detail = _kubectl_json(["get", "secret", name, "-n", namespace, "-o", "json"])
+        if detail.returncode:
+            raise RuntimeError(f"Could not check Secret '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
+        try:
+            metadata = (json.loads(detail.stdout) or {}).get("metadata")
+        except (json.JSONDecodeError, AttributeError):
+            raise RuntimeError(f"Could not read Secret '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
+        if _owned_by_online(metadata) and not _is_deprecated(metadata):
+            if not replace_owned:
+                print(f"  [INFO] Secret '{name}' from a previous wizard run found — reusing the "
+                      f"previous values; entries made this run are NOT applied "
+                      f"(delete the Secret first to set new credentials)")
+                return
+            resource_version = str(metadata.get("resourceVersion", "")) if isinstance(metadata, dict) else ""
+            if not resource_version:
+                raise RuntimeError(f"Could not update Secret '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
+            action = "replace"
+            print(f"  [INFO] Secret '{name}' from a previous wizard run found — updating it "
+                  f"with this run's values")
+        else:
+            raise RuntimeError(f"Secret '{name}' already exists; use reviewed values for upgrades instead of overwriting")
+    metadata = llm_contract.owner_metadata(INSTALLER)
+    metadata.update({"namespace": namespace, "name": name})
     document = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
-                "metadata": {"namespace": namespace, "name": name,
-                             "labels": {WIZARD_LABEL: "true"}},
+                "metadata": metadata,
                 "data": {key: base64.b64encode(value.encode()).decode() for key, value in values.items()}}
-    result = _kubectl_json(["create", "-f", "-"], stdin=json.dumps(document))
+    if resource_version:
+        document["metadata"]["resourceVersion"] = resource_version
+    result = _kubectl_json([action, "-f", "-"], stdin=json.dumps(document))
     if result.returncode:
         # Kubernetes error output can include submitted objects; never echo it.
-        raise RuntimeError(f"Creating Secret '{name}' failed; inspect Kubernetes status without exposing credentials")
+        verb = "Updating" if action == "replace" else "Creating"
+        raise RuntimeError(f"{verb} Secret '{name}' failed; inspect Kubernetes status without exposing credentials")
 
 
-def create_configmap(namespace, name, data):
-    result = _kubectl_json(["get", "configmap", name, "-n", namespace, "--ignore-not-found", "-o", "name"])
-    if result.returncode:
-        raise RuntimeError(f"Could not check ConfigMap '{name}' in namespace '{namespace}'; verify kubeconfig and RBAC")
-    if result.stdout.strip():
-        owned = _kubectl_json(["get", "configmap", name, "-n", namespace,
-                               "-o", f"jsonpath={{.metadata.labels.{WIZARD_LABEL}}}"])
-        if owned.returncode == 0 and owned.stdout.strip() == "true":
-            print(f"  [INFO] ConfigMap '{name}' from a previous wizard run found — reusing the "
-                  f"previous content; entries made this run are NOT applied "
-                  f"(delete the ConfigMap first to regenerate it)")
-            return
-        raise RuntimeError(f"ConfigMap '{name}' already exists; use existing references for upgrades")
-    document = {"apiVersion": "v1", "kind": "ConfigMap",
-                "metadata": {"namespace": namespace, "name": name,
-                             "labels": {WIZARD_LABEL: "true"}},
-                "data": data}
-    result = _kubectl_json(["create", "-f", "-"], stdin=json.dumps(document))
-    if result.returncode:
-        raise RuntimeError(f"Creating ConfigMap '{name}' failed; inspect Kubernetes status without exposing credentials")
+LLM_CAPABILITIES = ("chat", "embed", "rerank")
+LLM_CAPABILITY_FIELDS = ("provider", "model", "url", "existingSecret", "existingSecretKey")
+A2AT_LLM_FIELDS = ("provider", "model", "baseUrl", "existingSecret", "existingSecretKey")
+
+
+def _legacy_llm_error(component):
+    return ValueError(
+        f"Previous values for {component} do not contain the canonical new-style LLM fields. "
+        f"{llm_contract.legacy_migration_guidance(INSTALLER)}, or choose "
+        "'now' or 'clear' to continue."
+    )
+
+
+def _reject_unknown_fields(mapping, allowed, context):
+    unknown = sorted(set(mapping) - set(allowed))
+    if unknown:
+        raise ValueError(
+            f"Previous values for {context} contain unsupported fields "
+            f"({', '.join(unknown)}); inline secret material is not allowed in keep mode. "
+            "Store API keys in revisioned Kubernetes Secrets or choose 'now'/'clear'."
+        )
+
+
+def _reject_inline_api_key(mapping, context):
+    if not isinstance(mapping, dict):
+        return
+    value = mapping.get("apiKey")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return
+    raise ValueError(
+        f"Previous values for {context} contain unsupported fields (apiKey): "
+        "non-empty inline apiKey is not allowed in keep mode; store API keys in "
+        "revisioned Kubernetes Secrets or choose 'now'/'clear'."
+    )
+
+
+def _drop_empty_api_key(mapping):
+    if not isinstance(mapping, dict) or "apiKey" not in mapping:
+        return mapping
+    value = mapping.get("apiKey")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return {key: item for key, item in mapping.items() if key != "apiKey"}
+    return mapping
+
+
+def _string_fields(mapping, fields, context, component, legacy_on_missing=True):
+    if legacy_on_missing and any(key not in mapping for key in fields):
+        raise _legacy_llm_error(component)
+    for key in fields:
+        if not isinstance(mapping.get(key), str):
+            raise ValueError(f"Previous values for {context}.{key} must be a string")
+    return {key: mapping[key] for key in fields}
+
+
+def _validate_previous_llm(previous_values, enabled):
+    if previous_values is None:
+        raise ValueError("Choice 'keep' requires previous values; choose 'now' or 'clear'")
+    if not isinstance(previous_values, dict):
+        raise ValueError("Previous values must be a JSON object")
+    preserved = {}
+    for component in enabled:
+        block = previous_values.get(component)
+        if not isinstance(block, dict):
+            raise _legacy_llm_error(component)
+        llm = block.get("llm")
+        if not isinstance(llm, dict):
+            raise _legacy_llm_error(component)
+        _reject_unknown_fields(llm, LLM_CAPABILITIES, f"{component}.llm")
+        canonical_llm = {}
+        for capability in LLM_CAPABILITIES:
+            capability_config = llm.get(capability)
+            if capability_config is None:
+                raise _legacy_llm_error(component)
+            if not isinstance(capability_config, dict):
+                raise ValueError(
+                    f"Previous values for {component}.llm.{capability} must be a mapping"
+                )
+            context = f"{component}.llm.{capability}"
+            _reject_inline_api_key(capability_config, context)
+            capability_config = _drop_empty_api_key(capability_config)
+            _reject_unknown_fields(
+                capability_config, LLM_CAPABILITY_FIELDS, context,
+            )
+            canonical_llm[capability] = _string_fields(
+                capability_config, LLM_CAPABILITY_FIELDS,
+                context, component,
+            )
+        if "llmRevision" not in block:
+            raise _legacy_llm_error(component)
+        revision = block.get("llmRevision")
+        if not isinstance(revision, str):
+            raise ValueError(f"Previous values for {component}.llmRevision must be a string")
+        preserved_component = {"llm": canonical_llm, "llmRevision": revision}
+        has_secret_ref = any(
+            capability["existingSecret"]
+            for capability in canonical_llm.values()
+        )
+        if component == "orchestration":
+            a2at = block.get("a2atLlm")
+            if a2at is None:
+                raise _legacy_llm_error(component)
+            if not isinstance(a2at, dict):
+                raise ValueError("Previous values for orchestration.a2atLlm must be a mapping")
+            context = "orchestration.a2atLlm"
+            _reject_inline_api_key(a2at, context)
+            a2at = _drop_empty_api_key(a2at)
+            _reject_unknown_fields(a2at, A2AT_LLM_FIELDS, context)
+            canonical_a2at = _string_fields(
+                a2at, A2AT_LLM_FIELDS, context, component,
+            )
+            preserved_component["a2atLlm"] = canonical_a2at
+            has_secret_ref = has_secret_ref or bool(canonical_a2at["existingSecret"])
+        if revision == "":
+            if has_secret_ref:
+                raise ValueError(
+                    f"Previous values for {component} have an empty llmRevision but "
+                    "reference LLM Secrets"
+                )
+        elif not llm_contract.REVISION_RE.fullmatch(revision):
+            raise ValueError(
+                f"Previous values for {component}.llmRevision are invalid; "
+                "expected the canonical rev-<16 hex> format"
+            )
+        preserved[component] = preserved_component
+    return preserved
+
+
+def sanitize_previous_values(values):
+    """Return a safe projection of Helm previous values for the keep handoff.
+
+    Only whitelisted non-secret LLM fields and revisions survive; database,
+    admin, TLS, runtime and inline API-key material are never copied.
+    """
+    if values is None:
+        return None
+    if not isinstance(values, dict):
+        raise ValueError("Previous values must be a JSON object")
+    safe = {}
+    for component in COMPONENTS:
+        block = values.get(component)
+        if not isinstance(block, dict):
+            continue
+        projected = {}
+        revision = block.get("llmRevision")
+        if isinstance(revision, str):
+            projected["llmRevision"] = revision
+        llm = block.get("llm")
+        if isinstance(llm, dict):
+            safe_llm = {}
+            for capability in LLM_CAPABILITIES:
+                capability_config = llm.get(capability)
+                if not isinstance(capability_config, dict):
+                    continue
+                context = f"{component}.llm.{capability}"
+                _reject_inline_api_key(capability_config, context)
+                capability_config = _drop_empty_api_key(capability_config)
+                safe_llm[capability] = {
+                    key: capability_config[key]
+                    for key in LLM_CAPABILITY_FIELDS
+                    if isinstance(capability_config.get(key), str)
+                }
+            if safe_llm:
+                projected["llm"] = safe_llm
+        if component == "orchestration":
+            a2at = block.get("a2atLlm")
+            if isinstance(a2at, dict):
+                context = "orchestration.a2atLlm"
+                _reject_inline_api_key(a2at, context)
+                a2at = _drop_empty_api_key(a2at)
+                projected["a2atLlm"] = {
+                    key: a2at[key]
+                    for key in A2AT_LLM_FIELDS
+                    if isinstance(a2at.get(key), str)
+                }
+        if projected:
+            safe[component] = projected
+    return safe
+
+
+def _handoff_previous_values(llm_handoff, namespace, release):
+    if isinstance(llm_handoff, dict):
+        normalized = llm_contract.validate_handoff(
+            llm_handoff, installer=INSTALLER, release=release, namespace=namespace
+        )
+    else:
+        normalized = llm_contract.load_handoff(
+            llm_handoff, installer=INSTALLER, release=release, namespace=namespace
+        )
+    return llm_contract.handoff_values(normalized, validated=True)
+
+
+def _previous_values_from_handoff(llm_handoff, namespace, release, enabled):
+    handoff_map = _handoff_previous_values(llm_handoff, namespace, release)
+    previous = {}
+    missing = []
+    for component in enabled:
+        fragment = handoff_map.get(component)
+        if fragment is None:
+            missing.append(component)
+        else:
+            previous[component] = copy.deepcopy(fragment)
+    if missing:
+        placeholders = llm_contract.placeholder_plan_components(missing)
+        for component in missing:
+            previous[component] = copy.deepcopy(placeholders[component].values)
+    return previous
+
+
+def _preflight_kept_llm_refs(namespace, preserved_llm):
+    refs = {}
+    for component, preserved in preserved_llm.items():
+        for capability, cfg in preserved.get("llm", {}).items():
+            context = f"{component}.llm.{capability}.existingSecret"
+            name = cfg.get("existingSecret")
+            key = cfg.get("existingSecretKey")
+            if name:
+                if not key:
+                    raise ValueError(
+                        f"Previous values for {component}.llm.{capability} require "
+                        "existingSecretKey when existingSecret is set"
+                    )
+                refs[(name, key)] = context
+        if component == "orchestration":
+            context = "orchestration.a2atLlm.existingSecret"
+            a2at = preserved.get("a2atLlm", {})
+            name = a2at.get("existingSecret")
+            key = a2at.get("existingSecretKey")
+            if name:
+                if not key:
+                    raise ValueError(
+                        "Previous values for orchestration.a2atLlm require "
+                        "existingSecretKey when existingSecret is set"
+                    )
+                refs[(name, key)] = context
+    for (name, key), context in sorted(refs.items()):
+        found = llm_contract.classify_resource("secret", namespace, name)
+        if found is None:
+            raise ValueError(
+                f"Previous LLM secret reference {context} points to missing "
+                f"Secret {namespace}/{name}"
+            )
+        document, owner = found
+        if owner.kind != "current" or owner.installer != INSTALLER:
+            raise llm_contract.OwnershipConflictError(
+                f"Secret {namespace}/{name} referenced by previous LLM configuration "
+                f"is not owned by installer {INSTALLER!r}. "
+                f"{llm_contract.legacy_migration_guidance(INSTALLER)}"
+            )
+        metadata = document.get("metadata") if isinstance(document, dict) else None
+        if _is_deprecated(metadata):
+            raise llm_contract.OwnershipConflictError(
+                f"Secret {namespace}/{name} referenced by previous LLM configuration is deprecated"
+            )
+        if not llm_contract.secret_contains_key(document, key):
+            raise ValueError(
+                f"Previous LLM secret reference {context} points to Secret "
+                f"{namespace}/{name} missing key {key!r}"
+            )
 
 
 def step_banner(step, total, title):
@@ -284,22 +562,6 @@ def probe_llm(model, url, api_key):
         return False
 
 
-def models_yaml(chat, embed=None, rerank=None):
-    """models.yaml for chat plus optional embed/rerank; keys referenced by
-    env name, never inlined (embed drives semantic search/retrieval)."""
-    def block(capability, model, url):
-        return (f"  {capability}:\n"
-                "    provider: openai_compatible\n"
-                f"    model: {json.dumps(model)}\n"
-                f"    url: {json.dumps(url)}\n"
-                f"    api_key_env: LLM_{capability.upper()}_API_KEY\n")
-    text = "models:\n" + block("chat", chat[0], chat[1])
-    for capability, config in (("embed", embed), ("rerank", rerank)):
-        if config:
-            text += block(capability, config[0], config[1])
-    return text
-
-
 def collect_optional_model(component, capability):
     """Optional embed/rerank model: model id, URL and API key."""
     model = ask_optional(f"{component} {capability} model id")
@@ -349,7 +611,8 @@ def generate_password(length=16):
             return pwd
 
 
-def configure(namespace, release, output, tag=None):
+def configure(namespace, release, output, tag=None, previous_values=None,
+              helm_bin="helm", llm_handoff=None):
     if not output.parent.is_dir():
         raise ValueError("Output parent directory must already exist")
     if output.exists():
@@ -357,6 +620,9 @@ def configure(namespace, release, output, tag=None):
 
     prefix = release + "-"
 
+    # ==================================================================
+    # Prepare: collect every input and assemble canonical full values.
+    # ==================================================================
     # ------------------------------------------------------------------
     # Step 1: Components
     # ------------------------------------------------------------------
@@ -370,6 +636,7 @@ def configure(namespace, release, output, tag=None):
     # ------------------------------------------------------------------
     step_banner(2, 5, "Image Tags")
     tags = {}
+    frontend_type = "workflow-designer"
     if components["registry"]:
         tags["registry"] = ask("registry-center image tag", default=tag or "")
     if components["orchestration"]:
@@ -422,6 +689,9 @@ def configure(namespace, release, output, tag=None):
         else:
             db_type = next(iter(backends), "postgresql")
         print(f"  -> bundled in-cluster {db_type}")
+    backend = backends.get(db_type, {})
+    db_suffix = backend.get("credentialSecretSuffix") or db_type
+    db_key = backend.get("passwordKey") or "password"
     storage_node = None
     local_storage_class = "openan-local"
     if has_default_storageclass():
@@ -448,9 +718,11 @@ def configure(namespace, release, output, tag=None):
     step_banner(4, 5, "LLM Configuration")
     llm = {}
     a2at = None
-    models_ref = {}
+    llm_plans = {}
+    preserved_llm = None
 
-    configure_llm = choose("Configure LLM now", ["now", "skip"], "now")
+    default_llm_action = "keep" if (previous_values is not None or llm_handoff is not None) else "now"
+    configure_llm = choose("Configure LLM now", ["now", "keep", "clear"], default_llm_action)
     if configure_llm == "now":
         first = enabled[0]
         llm[first] = collect_llm(first)
@@ -468,9 +740,51 @@ def configure(namespace, release, output, tag=None):
                 a2at_url = ask("A2A-T SDK base URL (e.g. https://api.example.com/v1)")
                 a2at_key = ask_secret("A2A-T SDK API key")
                 a2at = {"model": a2at_model, "baseUrl": a2at_url, "key": a2at_key}
+
+        llm_config = {}
+        for component in enabled:
+            component_config = {}
+            for capability in ("chat", "embed", "rerank"):
+                model_config = llm[component].get(capability)
+                if model_config:
+                    component_config[capability] = {
+                        "model": model_config[0],
+                        "url": model_config[1],
+                        "api_key": model_config[2],
+                    }
+            if component == "orchestration" and a2at:
+                component_config["a2at"] = {
+                    "model": a2at["model"],
+                    "base_url": a2at["baseUrl"],
+                    "api_key": a2at["key"],
+                }
+            llm_config[component] = component_config
+        llm_plans = llm_contract.plan_components(release, enabled, llm_config)
+    elif configure_llm == "keep":
+        preserved_llm = None
+        if previous_values is not None:
+            try:
+                preserved_llm = _validate_previous_llm(previous_values, enabled)
+            except ValueError:
+                if llm_handoff is None:
+                    raise
+                preserved_llm = None
+        if preserved_llm is not None:
+            if llm_handoff is not None:
+                print("  Current Helm LLM values are already canonical; ignoring legacy migration handoff.")
+        elif llm_handoff is not None:
+            handoff_previous = _previous_values_from_handoff(
+                llm_handoff, namespace, release, enabled
+            )
+            preserved_llm = _validate_previous_llm(handoff_previous, enabled)
+        else:
+            preserved_llm = _validate_previous_llm(previous_values, enabled)
+        print("  Keeping previous LLM configuration; no LLM inputs collected.")
+    elif configure_llm == "clear":
+        llm_plans = llm_contract.placeholder_plan_components(enabled)
+        print("  LLM configuration cleared; the Chart placeholder models will be rendered.")
     else:
-        print("  LLM configuration skipped. models.yaml will use placeholder values.")
-        print("  Run configure.py again or use reviewed values to configure LLM later.")
+        raise ValueError(f"Unsupported LLM configuration choice: {configure_llm}")
 
     # ------------------------------------------------------------------
     # Step 5: Signing & Secrets
@@ -498,13 +812,10 @@ def configure(namespace, release, output, tag=None):
                 raise ValueError("Agent registry URL must start with http:// or https://")
 
     # Check public references before collecting/creating any credentials.
-    checks = [("configmap", name) for name in models_ref.values()]
     if signing_ref:
-        checks.append(("secret", signing_ref))
-    for kind, name in checks:
-        result = _kubectl_json(["get", kind, name, "-n", namespace, "-o", "name"])
+        result = _kubectl_json(["get", "secret", signing_ref, "-n", namespace, "-o", "name"])
         if result.returncode:
-            raise ValueError(f"Required model/signing reference is missing or inaccessible: {name}")
+            raise ValueError(f"Required signing reference is missing or inaccessible: {signing_ref}")
 
     print()
     print("  Setting up secrets (input is hidden)...")
@@ -553,71 +864,11 @@ def configure(namespace, release, output, tag=None):
                       "credential.orchestration.enabled=true\ncredential.orchestration.token_hash="
                       + hmac.new(hmac_key.encode(), token.encode(), hashlib.sha256).hexdigest() + "\n")
 
-    # Namespace creation is idempotent and carries no secret material.
-    ns = subprocess.run(["kubectl", "create", "namespace", namespace, "--dry-run=client", "-o", "json"],
-                        capture_output=True, text=True, check=True)
-    subprocess.run(["kubectl", "apply", "-f", "-"], input=ns.stdout, text=True, check=True)
-
-    # --- Create Secrets / ConfigMaps -----------------------------------------
-    if db_bundled:
-        # Bundled backend credential: name and key follow the chart's
-        # database.backends descriptor (openan-pg/postgres-password,
-        # openan-mysql/mysql-root-password, ...).
-        backend = backends.get(db_type, {})
-        db_suffix = backend.get("credentialSecretSuffix") or db_type
-        db_key = backend.get("passwordKey") or "password"
-        create_secret(namespace, prefix + db_suffix, {db_key: db_password})
-    else:
-        # Per-service external SQL credentials (chart contract:
-        # database.<service>.existingSecret, key db-password).
-        if components["registry"]:
-            create_secret(namespace, prefix + "rc-db", {"db-password": db_password})
-        if components["orchestration"]:
-            create_secret(namespace, prefix + "oc-db", {"db-password": db_password})
-
-    if configure_llm == "now":
-        for component in enabled:
-            name = prefix + ("rc-models" if component == "registry" else "oc-models")
-            create_configmap(namespace, name,
-                             {"models.yaml": models_yaml(llm[component]["chat"],
-                                                         llm[component]["embed"],
-                                                         llm[component]["rerank"])})
-            models_ref[component] = name
-
-    rc_runtime = {"INTEGRATION_TOKEN_HMAC_KEY": hmac_key, "INTEGRATION_FINGERPRINT_KEY": fingerprint} \
-        if components["registry"] else None
-    if rc_runtime is not None and configure_llm == "now" and components["registry"]:
-        rc_runtime["LLM_CHAT_API_KEY"] = llm["registry"]["chat"][2]
-        for capability in ("embed", "rerank"):
-            if llm["registry"][capability]:
-                rc_runtime[f"LLM_{capability.upper()}_API_KEY"] = llm["registry"][capability][2]
-    oc_runtime = {}
-    if admin is not None:
-        oc_runtime["OC_ADMIN_INITIAL_PASSWORD"] = admin
-        if components["registry"]:
-            oc_runtime["REGISTRY_ACCESS_TOKEN"] = token
-        if configure_llm == "now" and components["orchestration"]:
-            oc_runtime["LLM_CHAT_API_KEY"] = llm["orchestration"]["chat"][2]
-            for capability in ("embed", "rerank"):
-                if llm["orchestration"][capability]:
-                    oc_runtime[f"LLM_{capability.upper()}_API_KEY"] = llm["orchestration"][capability][2]
-    if a2at:
-        oc_runtime["A2AT_LLM_API_KEY"] = a2at["key"]
-    if rc_runtime is not None:
-        create_secret(namespace, prefix + "rc-runtime", rc_runtime)
-        create_secret(namespace, prefix + "rc-credentials", {"integration_credentials.conf": credential})
-    if oc_runtime:
-        create_secret(namespace, prefix + "oc-runtime", oc_runtime)
-
-    # --- HTTPS (optional, self-signed) ---------------------------------------
+    # --- HTTPS selection and entry address (read-only kubectl lookups) --------
     https_enabled = choose("Enable HTTPS with self-signed certificates", ["yes", "no"], "yes")
     https_config = {}
-    # The external entry follows the ingress-nginx LoadBalancer state, matching
-    # the offline installer: the MetalLB VIP is preferred; a node IP takes over
-    # when no VIP is assigned (NodePort entry through ingress-nginx). The same
-    # IP is signed into the public certificate SAN and used as the Ingress host,
-    # so clients reach the platform by a name the certificate was issued for.
     ingress_host = ""
+    san_ips = []
     if https_enabled == "yes":
         # VIP of the ingress-nginx LoadBalancer, when a MetalLB pool assigned one.
         vip = subprocess.run(
@@ -640,6 +891,217 @@ def configure(namespace, release, output, tag=None):
                 "No ingress VIP or node IP found for the HTTPS certificate; "
                 "configure a MetalLB pool or check kubectl access")
         ingress_host = vip_ip or node_ip
+        https_config = {
+            "tls": {"enabled": True, "verifyClient": False},
+            "backendTls": {"verifyServer": True, "existingSecret": prefix + "ingress-client"},
+        }
+
+    # --- Assemble non-secret values -------------------------------------------
+    # Registry-only deploys no frontend: the frontend tag is only assigned
+    # inside the orchestration guard (Step 2) and is meaningless when the
+    # frontend is disabled — read it with a default so the values assembly
+    # never depends on which components were selected (issue #62).
+    frontend_values = {"image": {"tag": tags.get("frontend", "")}}
+    if components["orchestration"]:
+        frontend_values["type"] = frontend_type or "workflow-designer"
+    if https_enabled == "yes":
+        # Chart contract (values.yaml/validate.yaml): nested under
+        # frontend.backendTls.{verifyServer,existingSecret} — NOT flat keys.
+        frontend_values["backendTls"] = https_config["backendTls"]
+    database_values = {"bundled": db_bundled, "type": db_type}
+    if db_bundled:
+        database_values["existingSecret"] = prefix + db_suffix
+    else:
+        database_values.update({"host": db_host, "port": int(db_port)})
+        if components["registry"]:
+            database_values["registry"] = {"existingSecret": prefix + "rc-db"}
+        if components["orchestration"]:
+            database_values["orchestration"] = {"existingSecret": prefix + "oc-db"}
+    values = {"namespace": namespace, "frontend": frontend_values,
+              "database": database_values}
+    if storage_node is not None:
+        storage_block = {"createStorageClass": True, "storageClassName": local_storage_class}
+        if db_bundled:
+            storage_block.update({"createPV": True, "useHostPath": True, "nodeName": storage_node})
+        values["database"]["storage"] = storage_block
+    if components["registry"]:
+        values["registry"] = {"runtimeSecret": prefix + "rc-runtime",
+                              "credentialSecret": prefix + "rc-credentials",
+                              "modelsConfigMap": "", "image": {"tag": tags["registry"]}}
+        if configure_llm in ("now", "clear"):
+            values["registry"].update(copy.deepcopy(llm_plans["registry"].values))
+        else:
+            values["registry"]["llm"] = copy.deepcopy(preserved_llm["registry"]["llm"])
+            values["registry"]["llmRevision"] = preserved_llm["registry"]["llmRevision"]
+        if https_enabled == "yes":
+            values["registry"]["tls"] = {"enabled": True, "verifyClient": False,
+                                          "mode": "secret", "existingSecret": prefix + "rc-tls"}
+            values["registry"]["ingressClientSecret"] = prefix + "ingress-client"
+        if signing_ref:
+            values["registry"]["signing"] = {"mode": "secret", "existingSecret": signing_ref}
+        else:
+            values["registry"]["signing"] = {"mode": "auto"}
+        if storage_node is not None:
+            values["registry"]["persistence"] = {
+                "storageClassName": local_storage_class, "createPV": True,
+                "useHostPath": True, "nodeName": storage_node}
+    else:
+        values["registry"] = {"enabled": False}
+    if components["orchestration"]:
+        values["orchestration"] = {"runtimeSecret": prefix + "oc-runtime",
+                                   "modelsConfigMap": "",
+                                   "image": {"tag": tags["orchestration"]}}
+        if configure_llm in ("now", "clear"):
+            values["orchestration"].update(copy.deepcopy(llm_plans["orchestration"].values))
+        else:
+            values["orchestration"]["llm"] = copy.deepcopy(preserved_llm["orchestration"]["llm"])
+            values["orchestration"]["llmRevision"] = preserved_llm["orchestration"]["llmRevision"]
+            values["orchestration"]["a2atLlm"] = copy.deepcopy(
+                preserved_llm["orchestration"]["a2atLlm"])
+        if https_enabled == "yes":
+            values["orchestration"]["tls"] = {"enabled": True, "verifyClient": False,
+                                               "mode": "secret", "existingSecret": prefix + "oc-tls"}
+            values["orchestration"]["ingressClientSecret"] = prefix + "ingress-client"
+            values["orchestration"]["clientVerifyServer"] = True
+            values["orchestration"]["registryClientSecret"] = prefix + "registry-client"
+        if agent_registry_url:
+            values["orchestration"]["agentRegistryUrl"] = agent_registry_url
+        if storage_node is not None:
+            values["orchestration"]["persistence"] = {
+                "storageClassName": local_storage_class, "createPV": True,
+                "useHostPath": True, "nodeName": storage_node}
+    else:
+        values["orchestration"] = {"enabled": False}
+        values["frontend"] = {"enabled": False, "image": {"tag": tags.get("frontend", "")}}
+    # The external entry follows the discovered address: HTTPS writes the
+    # ingress-nginx entry IP as the Ingress host (SAN IP in the certificate,
+    # catch-all rule in the chart — Kubernetes rejects bare IPs in rules[]);
+    # HTTP keeps the empty catch-all host for direct IP access.
+    values["ingress"] = {"host": ingress_host}
+    if https_enabled == "yes" and ingress_host:
+        values["ingress"]["tls"] = {"enabled": True, "secretName": prefix + "public-tls"}
+
+    values_text = llm_contract.serialize_values(values)
+
+    # ==================================================================
+    # Validate: Helm render gate before any cluster mutation.
+    # ==================================================================
+    llm_contract.validate_helm_render(
+        CHART_DIR, release, namespace, values_text, helm_bin=helm_bin
+    )
+
+    # ==================================================================
+    # Preflight: ownership checks for every target resource.
+    # ==================================================================
+    target_secret_names = []
+    if db_bundled:
+        target_secret_names.append(prefix + db_suffix)
+    else:
+        if components["registry"]:
+            target_secret_names.append(prefix + "rc-db")
+        if components["orchestration"]:
+            target_secret_names.append(prefix + "oc-db")
+    if components["registry"]:
+        target_secret_names.extend([prefix + "rc-runtime", prefix + "rc-credentials"])
+    if components["orchestration"]:
+        target_secret_names.append(prefix + "oc-runtime")
+    if https_enabled == "yes":
+        target_secret_names.extend([
+            prefix + "rc-tls", prefix + "oc-tls", prefix + "ingress-client",
+            prefix + "registry-client", prefix + "public-tls",
+        ])
+    new_llm_secret_names = []
+    if configure_llm == "now":
+        for component in enabled:
+            plan = llm_plans[component]
+            if plan.secret_name and plan.secret_values:
+                new_llm_secret_names.append(plan.secret_name)
+
+    chart_configmap_names = []
+    for component in COMPONENTS:
+        if components[component]:
+            chart_configmap_names.extend([
+                "registry-center-config" if component == "registry"
+                else "orchestration-center-config",
+                "registry-center-models" if component == "registry"
+                else "orchestration-center-models",
+            ])
+    if components["orchestration"] and frontend_type == "workflow-designer":
+        chart_configmap_names.append("openan-frontend-nginx-config")
+    for name in chart_configmap_names:
+        llm_contract.preflight_chart_configmap(namespace, release, name)
+    chart_secret_names = []
+    if components["registry"]:
+        chart_secret_names.append("registry-center-secret")
+        if signing_ref is None:
+            chart_secret_names.append("registry-center-signing")
+    if components["orchestration"]:
+        chart_secret_names.append("orchestration-center-secret")
+    for name in chart_secret_names:
+        llm_contract.preflight_chart_secret(namespace, release, name)
+    if configure_llm == "keep":
+        _preflight_kept_llm_refs(namespace, preserved_llm)
+    for name in target_secret_names:
+        llm_contract.preflight_secret_absent_or_owned(namespace, name, INSTALLER)
+    for name in new_llm_secret_names:
+        found = llm_contract.classify_resource("secret", namespace, name)
+        if found is None:
+            continue
+        document, owner = found
+        if owner.kind != "current" or owner.installer != INSTALLER:
+            raise llm_contract.OwnershipConflictError(
+                f"Secret {namespace}/{name} is not owned by installer {INSTALLER!r}"
+            )
+        raise llm_contract.OwnershipConflictError(
+            f"LLM Secret {namespace}/{name} already exists; refusing to overwrite"
+        )
+
+    # ==================================================================
+    # Apply: only after all gates pass may secrets/values be written.
+    # ==================================================================
+    # Namespace creation is idempotent and carries no secret material.
+    ns = subprocess.run(["kubectl", "create", "namespace", namespace, "--dry-run=client", "-o", "json"],
+                        capture_output=True, text=True, check=True)
+    subprocess.run(["kubectl", "apply", "-f", "-"], input=ns.stdout, text=True, check=True)
+
+    # --- Create Secrets -------------------------------------------------------
+    if db_bundled:
+        # Bundled backend credential: name and key follow the chart's
+        # database.backends descriptor (openan-pg/postgres-password,
+        # openan-mysql/mysql-root-password, ...).
+        create_secret(namespace, prefix + db_suffix, {db_key: db_password})
+    else:
+        # Per-service external SQL credentials (chart contract:
+        # database.<service>.existingSecret, key db-password).
+        if components["registry"]:
+            create_secret(namespace, prefix + "rc-db", {"db-password": db_password})
+        if components["orchestration"]:
+            create_secret(namespace, prefix + "oc-db", {"db-password": db_password})
+
+    if configure_llm == "now":
+        for component in enabled:
+            plan = llm_plans[component]
+            if plan.secret_name and plan.secret_values:
+                document = llm_contract.secret_document(
+                    namespace, plan.secret_name, plan.secret_values, INSTALLER
+                )
+                llm_contract.create_owned_secret(namespace, document)
+
+    rc_runtime = {"INTEGRATION_TOKEN_HMAC_KEY": hmac_key, "INTEGRATION_FINGERPRINT_KEY": fingerprint} \
+        if components["registry"] else None
+    oc_runtime = {}
+    if admin is not None:
+        oc_runtime["OC_ADMIN_INITIAL_PASSWORD"] = admin
+        if components["registry"]:
+            oc_runtime["REGISTRY_ACCESS_TOKEN"] = token
+    if rc_runtime is not None:
+        create_secret(namespace, prefix + "rc-runtime", rc_runtime)
+        create_secret(namespace, prefix + "rc-credentials", {"integration_credentials.conf": credential})
+    if components["orchestration"]:
+        create_secret(namespace, prefix + "oc-runtime", oc_runtime)
+
+    # --- HTTPS (optional, self-signed) ---------------------------------------
+    if https_enabled == "yes":
         # Generate self-signed certificates with the standalone gen_certs.py
         # tool (cryptography library only; no source-tree dependency). The
         # tool lives in the repo-root tool/ directory (moved there from the
@@ -690,108 +1152,60 @@ def configure(namespace, release, output, tag=None):
             "tls.crt": (cert_dir / "ingress" / "tls.crt").read_text(),
             "tls.key": (cert_dir / "ingress" / "tls.key").read_text(),
         })
-        https_config = {
-            "tls": {"enabled": True, "verifyClient": False},
-            "backendTls": {"verifyServer": True, "existingSecret": prefix + "ingress-client"},
-        }
-
-    # --- Assemble non-secret values -------------------------------------------
-    # Registry-only deploys no frontend: the frontend tag is only assigned
-    # inside the orchestration guard (Step 2) and is meaningless when the
-    # frontend is disabled — read it with a default so the values assembly
-    # never depends on which components were selected (issue #62).
-    frontend_values = {"image": {"tag": tags.get("frontend", "")}}
-    if components["orchestration"]:
-        frontend_values["type"] = frontend_type or "workflow-designer"
-    if https_enabled == "yes":
-        # Chart contract (values.yaml/validate.yaml): nested under
-        # frontend.backendTls.{verifyServer,existingSecret} — NOT flat keys.
-        frontend_values["backendTls"] = https_config["backendTls"]
-    database_values = {"bundled": db_bundled, "type": db_type}
-    if db_bundled:
-        database_values["existingSecret"] = prefix + (backends.get(db_type, {}).get("credentialSecretSuffix") or db_type)
-    else:
-        database_values.update({"host": db_host, "port": int(db_port)})
-        if components["registry"]:
-            database_values["registry"] = {"existingSecret": prefix + "rc-db"}
-        if components["orchestration"]:
-            database_values["orchestration"] = {"existingSecret": prefix + "oc-db"}
-    values = {"namespace": namespace, "frontend": frontend_values,
-              "database": database_values}
-    if storage_node is not None:
-        storage_block = {"createStorageClass": True, "storageClassName": local_storage_class}
-        if db_bundled:
-            storage_block.update({"createPV": True, "useHostPath": True, "nodeName": storage_node})
-        values["database"]["storage"] = storage_block
-    if components["registry"]:
-        values["registry"] = {"runtimeSecret": prefix + "rc-runtime",
-                              "credentialSecret": prefix + "rc-credentials",
-                              "modelsConfigMap": models_ref.get("registry", ""), "image": {"tag": tags["registry"]}}
-        if https_enabled == "yes":
-            values["registry"]["tls"] = {"enabled": True, "verifyClient": False,
-                                          "mode": "secret", "existingSecret": prefix + "rc-tls"}
-            values["registry"]["ingressClientSecret"] = prefix + "ingress-client"
-        if signing_ref:
-            values["registry"]["signing"] = {"mode": "secret", "existingSecret": signing_ref}
-        else:
-            values["registry"]["signing"] = {"mode": "auto"}
-        if storage_node is not None:
-            values["registry"]["persistence"] = {
-                "storageClassName": local_storage_class, "createPV": True,
-                "useHostPath": True, "nodeName": storage_node}
-    else:
-        values["registry"] = {"enabled": False}
-    if components["orchestration"]:
-        values["orchestration"] = {"runtimeSecret": prefix + "oc-runtime",
-                                   "modelsConfigMap": models_ref.get("orchestration", ""),
-                                   "image": {"tag": tags["orchestration"]}}
-        if https_enabled == "yes":
-            values["orchestration"]["tls"] = {"enabled": True, "verifyClient": False,
-                                               "mode": "secret", "existingSecret": prefix + "oc-tls"}
-            values["orchestration"]["ingressClientSecret"] = prefix + "ingress-client"
-            values["orchestration"]["clientVerifyServer"] = True
-            values["orchestration"]["registryClientSecret"] = prefix + "registry-client"
-        if agent_registry_url:
-            values["orchestration"]["agentRegistryUrl"] = agent_registry_url
-        if a2at:
-            values["orchestration"]["a2atLlm"] = {"provider": "openai",
-                                                  "model": a2at["model"],
-                                                  "baseUrl": a2at["baseUrl"]}
-        if storage_node is not None:
-            values["orchestration"]["persistence"] = {
-                "storageClassName": local_storage_class, "createPV": True,
-                "useHostPath": True, "nodeName": storage_node}
-    else:
-        values["orchestration"] = {"enabled": False}
-        values["frontend"] = {"enabled": False, "image": {"tag": tags.get("frontend", "")}}
-    # The external entry follows the discovered address: HTTPS writes the
-    # ingress-nginx entry IP as the Ingress host (SAN IP in the certificate,
-    # catch-all rule in the chart — Kubernetes rejects bare IPs in rules[]);
-    # HTTP keeps the empty catch-all host for direct IP access.
-    values["ingress"] = {"host": ingress_host}
-    if https_enabled == "yes" and ingress_host:
-        values["ingress"]["tls"] = {"enabled": True, "secretName": prefix + "public-tls"}
 
     # Only non-secret JSON/YAML-compatible values. Exclusive creation preserves operator files.
     with output.open("x", encoding="utf-8") as stream:
-        json.dump(values, stream, indent=2)
+        stream.write(values_text)
     print("Non-secret values created. Secrets are stored only in Kubernetes. Use reviewed HTTPS values for production.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--namespace", required=True)
-    parser.add_argument("--release", required=True)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--namespace")
+    parser.add_argument("--release")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--tag", help="Default image tag for components that don't specify one")
+    parser.add_argument("--previous-values", type=Path,
+                        help="Previous Helm release values JSON (helm get values -o json)")
+    parser.add_argument("--llm-handoff", type=Path,
+                        help="Non-secret migration handoff JSON for keep mode")
+    parser.add_argument("--helm-bin", default="helm", help="Helm binary (default: helm)")
+    parser.add_argument("--sanitize-previous-values", action="store_true",
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.sanitize_previous_values:
+        try:
+            raw_values = json.load(sys.stdin)
+            sanitized_values = sanitize_previous_values(raw_values)
+        except (ValueError, OSError) as error:
+            print(f"Previous values sanitization failed: {error}", file=sys.stderr)
+            raise SystemExit(1)
+        json.dump(sanitized_values, sys.stdout, sort_keys=True, indent=2)
+        sys.stdout.write("\n")
+        raise SystemExit(0)
+    if not args.namespace or not args.release or args.output is None:
+        parser.error("--namespace, --release and --output are required")
     for name in (args.namespace, args.release):
         if not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", name) or len(name) > 53:
             parser.error("Invalid namespace/release")
     try:
-        configure(args.namespace, args.release, args.output, tag=args.tag)
-    except (ValueError, RuntimeError, OSError, EOFError, subprocess.SubprocessError) as error:
+        previous_values = None
+        if args.previous_values is not None:
+            with args.previous_values.open("r", encoding="utf-8") as stream:
+                try:
+                    parsed_previous = json.load(stream)
+                except json.JSONDecodeError as error:
+                    raise ValueError("Previous values file is not valid JSON") from error
+            if parsed_previous is not None:
+                if not isinstance(parsed_previous, dict):
+                    raise ValueError("Previous values file must contain a JSON object")
+                previous_values = parsed_previous
+        configure(args.namespace, args.release, args.output, tag=args.tag,
+                  previous_values=previous_values, helm_bin=args.helm_bin,
+                  llm_handoff=args.llm_handoff)
+    except (ValueError, RuntimeError, OSError, EOFError,
+            subprocess.SubprocessError, llm_contract.ContractError) as error:
         # Concrete reason, never the value: every raise site is audited to
         # exclude secrets (and kubectl stderr, which can echo submitted objects).
         parser.exit(2, f"Configuration failed: {error}\n"
-                      "Secret values are never echoed; existing Secrets are not overwritten.\n")
+                      "Secret values are never echoed; operator-created Secrets are never overwritten.\n")

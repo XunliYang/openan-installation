@@ -41,17 +41,7 @@ data:
   DB_POOL_MIN: "2"
   DB_POOL_MAX: "10"
 
-  # LLM Chat
-  LLM_CHAT_MODEL: {{ .Values.registry.llm.chat.model | quote }}
-  LLM_CHAT_URL: {{ .Values.registry.llm.chat.url | quote }}
-
-  # LLM Embed
-  LLM_EMBED_MODEL: {{ .Values.registry.llm.embed.model | quote }}
-  LLM_EMBED_URL: {{ .Values.registry.llm.embed.url | quote }}
-
-  # LLM Rerank
-  LLM_RERANK_MODEL: {{ .Values.registry.llm.rerank.model | quote }}
-  LLM_RERANK_URL: {{ .Values.registry.llm.rerank.url | quote }}
+  LLM_CONFIG_FILE: "/opt/registry-center/etc/config/models.yaml"
 
   # VectorDB
   USE_VECTORDB: {{ .Values.registry.vectordb.enabled | quote }}

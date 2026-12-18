@@ -269,7 +269,13 @@ def test_signing_names_and_full_model_mount():
     docs = render({"registry.signing.mode": "auto"})
     assert set(docs["registry-center-signing"]["data"]) == {"sign.cer", "sign_key.pem", "cert_pwd"}
     models = yaml.safe_load(docs["registry-center-models"]["data"]["models.yaml"])
-    assert set(models["models"]) == {"chat", "embed", "rerank"}
+    assert set(models["models"]) == {"chat"}
+    configured = render({"registry.llm.embed.model": "emb",
+                         "registry.llm.embed.url": "https://llm.example/v1/embeddings",
+                         "registry.llm.rerank.model": "rr",
+                         "registry.llm.rerank.url": "https://llm.example/v1/rerank"})
+    full = yaml.safe_load(configured["registry-center-models"]["data"]["models.yaml"])
+    assert set(full["models"]) == {"chat", "embed", "rerank"}
 
 
 def test_orchestration_a2at_sdk_llm_renders():
@@ -692,7 +698,10 @@ def test_build_failure_is_nonzero_and_does_not_report_success(tmp_path):
     def shell_path(path):
         if os.name != "nt":
             return str(path)
-        return subprocess.check_output([BASH, "-c", 'cygpath -u "$1"', "test", str(path)], text=True).strip()
+        return subprocess.check_output(
+            [BASH, "-c", 'cygpath -u "$1"', "test", str(path)],
+            text=True, encoding="utf-8",
+        ).strip()
     command = [BASH, "-c", 'export PATH="$1:$PATH"; shift; exec bash "$@"', "test", shell_path(shim),
                shell_path(ROOT / "containerized/build/build.sh"), "registry", "--platforms", "linux/amd64",
                "--no-push", "--registry-release", archive.as_uri()]

@@ -62,6 +62,7 @@ SPDX-License-Identifier: Apache-2.0 */}}
 {{- if .Values.registry.vectordb.enabled }}{{ fail "Current RC legacy vector-only mode has no authoritative SQL record store; keep vectordb.enabled=false for full business APIs" }}{{ end }}
 {{- end }}
 {{- if and .Values.orchestration.enabled (or (ne (toString .Values.orchestration.replicas) "1") .Values.orchestration.hpa.enabled) }}{{ fail "OC sessions are process-local: use one replica and disable HPA until shared sessions exist" }}{{ end }}
+{{- if and .Values.orchestration.enabled .Values.orchestration.a2atLlm.existingSecret (not .Values.orchestration.a2atLlm.existingSecretKey) }}{{ fail "orchestration.a2atLlm.existingSecretKey is required when existingSecret is set" }}{{ end }}
 {{- $registryClaim := default "registry-center-runtime" .Values.registry.persistence.existingClaim }}
 {{- $orchestrationClaim := default "orchestration-center-runtime" .Values.orchestration.persistence.existingClaim }}
 {{- if and .Values.registry.enabled .Values.orchestration.enabled (eq $registryClaim $orchestrationClaim) }}{{ fail "registry and orchestration must use separate runtime claims" }}{{ end }}
@@ -100,6 +101,13 @@ SPDX-License-Identifier: Apache-2.0 */}}
 {{- end }}
 {{- range $component := list "registry" "orchestration" }}
 {{- $c := index $.Values $component }}
+{{- if $c.enabled }}
+{{- range $cap, $model := $c.llm }}
+{{- if and $model.existingSecret (not $model.existingSecretKey) }}
+{{- fail (printf "%s.llm.%s.existingSecretKey is required when existingSecret is set" $component $cap) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if not $c.modelsConfigMap }}
 {{- range $cap, $model := $c.llm }}
 {{- if and $model.model (not (has (default "openai_compatible" $model.provider) (list "openai_compatible" "openai"))) }}

@@ -1,6 +1,7 @@
 {{/* Copyright (c) 2026 Huawei Technologies Co., Ltd. SPDX-License-Identifier: Apache-2.0 */}}
 {{- if .Values.orchestration.enabled }}
 {{- $c := .Values.orchestration }}
+{{- if and $c.a2atLlm.existingSecret (not $c.a2atLlm.existingSecretKey) }}{{ fail "orchestration.a2atLlm.existingSecretKey is required when existingSecret is set" }}{{ end }}
 {{- $v := $c.retrieval.vector }}
 {{- range $key := list "enabled" "rerank" "llmFinal" "strict" }}
 {{- if not (kindIs "bool" (index $v $key)) }}{{ fail (printf "orchestration.retrieval.vector.%s must be boolean" $key) }}{{ end }}
@@ -16,7 +17,6 @@
 {{- if not $model.url }}{{ fail (printf "orchestration.llm.%s.url is required" $cap) }}{{ end }}
 {{- if not (has (default "openai_compatible" $model.provider) (list "openai_compatible" "openai")) }}{{ fail "use modelsConfigMap for provider/auth extensions" }}{{ end }}
 {{- if and $model.keyless (or $model.apiKey $model.existingSecret) }}{{ fail "keyless model must not also specify apiKey/existingSecret" }}{{ end }}
-{{- if and $model.existingSecret (not $model.existingSecretKey) }}{{ fail "model existingSecretKey is required" }}{{ end }}
 {{- end }}
 {{- end }}
 {{- if $v.enabled }}

@@ -248,6 +248,96 @@ ask_choice() {
 }
 
 # ---------------------------------------------------------------------------
+# LLM config validation / secret file permissions
+# ---------------------------------------------------------------------------
+validate_llm_mode() {
+    case "${LLM_MODE:-}" in
+        ""|configure|keep|clear) return 0 ;;
+        *)
+            log_error "LLM_MODE must be configure, keep, or clear (got: ${LLM_MODE})"
+            return 1
+            ;;
+    esac
+}
+
+# Best-effort static scan: handles plain/exported/readonly/declare/typeset/local
+# declarations and multiple leading assignments. Exotic shell constructs may
+# still hide credentials, so config.env containing credentials should always be
+# kept at mode 0600 regardless of this parser.
+config_file_has_api_keys() {
+    local file="$1"
+    [ -n "${REGISTRY_CHAT_APIKEY:-}${REGISTRY_EMBED_APIKEY:-}${REGISTRY_RERANK_APIKEY:-}${ORCH_CHAT_APIKEY:-}${ORCH_EMBED_APIKEY:-}${ORCH_RERANK_APIKEY:-}${ORCH_A2AT_APIKEY:-}${DB_PASSWORD:-}${OC_ADMIN_PASSWORD:-}" ] && return 0
+    [ -r "$file" ] || return 1
+    local line normalized secret_key value inner
+    local -a secret_keys=(
+        REGISTRY_CHAT_APIKEY REGISTRY_EMBED_APIKEY REGISTRY_RERANK_APIKEY
+        ORCH_CHAT_APIKEY ORCH_EMBED_APIKEY ORCH_RERANK_APIKEY ORCH_A2AT_APIKEY
+        DB_PASSWORD OC_ADMIN_PASSWORD
+    )
+    while IFS= read -r line || [ -n "$line" ]; do
+        normalized="${line#"${line%%[![:space:]]*}"}"
+        case "$normalized" in
+            ""|\#*) continue ;;
+        esac
+        while [[ "$normalized" =~ ^(export|readonly|declare|typeset|local)([[:space:]]+.*)?$ ]]; do
+            normalized="${BASH_REMATCH[2]}"
+            normalized="${normalized#"${normalized%%[![:space:]]*}"}"
+            while [[ "$normalized" =~ ^-[A-Za-z]+[[:space:]]+(.*)$ ]]; do
+                normalized="${BASH_REMATCH[1]}"
+            done
+        done
+        for secret_key in "${secret_keys[@]}"; do
+            if [[ "$normalized" =~ (^|[[:space:]])${secret_key}[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+                value="${BASH_REMATCH[2]}"
+                case "$value" in
+                    \"*)
+                        inner="${value#\"}"
+                        value="${inner%%\"*}"
+                        ;;
+                    \'*)
+                        inner="${value#\'}"
+                        value="${inner%%\'*}"
+                        ;;
+                    *)
+                        value="${value%%[[:space:]]*}"
+                        ;;
+                esac
+                [ -n "$value" ] && return 0
+            fi
+        done
+    done < "$file"
+    return 1
+}
+
+unexport_llm_secret_env() {
+    declare -g +x REGISTRY_CHAT_APIKEY REGISTRY_EMBED_APIKEY REGISTRY_RERANK_APIKEY \
+        ORCH_CHAT_APIKEY ORCH_EMBED_APIKEY ORCH_RERANK_APIKEY ORCH_A2AT_APIKEY \
+        DB_PASSWORD OC_ADMIN_PASSWORD 2>/dev/null || true
+}
+
+validate_config_permissions() {
+    local file="$1"
+    if ! config_file_has_api_keys "$file"; then
+        return 0
+    fi
+    local mode=""
+    mode="$(stat -c '%a' "$file" 2>/dev/null || true)"
+    if [ -z "$mode" ]; then
+        mode="$(stat -f '%Lp' "$file" 2>/dev/null || true)"
+    fi
+    if [ -z "$mode" ]; then
+        log_error "Cannot determine permissions of $file; refusing to continue with API keys configured."
+        return 1
+    fi
+    if (( (8#$mode) & 8#077 )); then
+        log_error "Config file $file contains API keys and is accessible by group/others (mode $mode)."
+        log_error "Restrict it with: chmod 600 $file"
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Config file handling (config.env is a plain KEY=VALUE shell file)
 # ---------------------------------------------------------------------------
 load_config() {
@@ -261,53 +351,89 @@ load_config() {
     . "$file"
 }
 
+config_quote() {
+    local value="${1:-}"
+    local out="" ch i
+    for ((i = 0; i < ${#value}; i++)); do
+        ch="${value:i:1}"
+        case "$ch" in
+            '\') out+='\\' ;;
+            '"') out+='\"' ;;
+            '$') out+='\$' ;;
+            '`') out+='\`' ;;
+            *) out+="$ch" ;;
+        esac
+    done
+    printf '"%s"' "$out"
+}
+
 save_config() {
     local file="$1"
+    write_config_line() {
+        printf '%s=%s\n' "$1" "$(config_quote "${2:-}")"
+    }
     # umask 077 in a subshell: private at creation, not after a world-readable write
     (umask 077
     {
         echo "# OpenAN offline installation config (generated $(date -u +%Y-%m-%dT%H:%M:%SZ))"
-        echo "K8S_NAMESPACE=\"${K8S_NAMESPACE}\""
-        echo "STORAGE_NODE=\"${STORAGE_NODE}\""
-        echo "REGISTRY_NODE=\"${REGISTRY_NODE}\""
-        echo "REGISTRY_NODE_IP=\"${REGISTRY_NODE_IP}\""
-        echo "REGISTRY_NODEPORT=\"${REGISTRY_NODEPORT}\""
-        echo "INSTALL_REGISTRY=\"${INSTALL_REGISTRY}\""
-        echo "INSTALL_METALLB=\"${INSTALL_METALLB}\""
-        echo "METALLB_POOL=\"${METALLB_POOL}\""
-        echo "INGRESS_HOST=\"${INGRESS_HOST}\""
-        echo "HTTPS_ENABLED=\"${HTTPS_ENABLED}\""
-        echo "HTTPS_VERIFY_CLIENT=\"${HTTPS_VERIFY_CLIENT}\""
-        echo "RC_TLS_SECRET=\"${RC_TLS_SECRET}\""
-        echo "OC_TLS_SECRET=\"${OC_TLS_SECRET}\""
-        echo "INGRESS_CLIENT_SECRET=\"${INGRESS_CLIENT_SECRET}\""
-        echo "REGISTRY_CLIENT_SECRET=\"${REGISTRY_CLIENT_SECRET}\""
-        echo "PUBLIC_TLS_SECRET=\"${PUBLIC_TLS_SECRET}\""
-        echo "DB_TYPE=\"${DB_TYPE}\""
-        echo "DB_HOST=\"${DB_HOST}\""
-        echo "DB_PORT=\"${DB_PORT}\""
-        echo "DB_PASSWORD=\"${DB_PASSWORD}\""
-        echo "STORAGE_MODE=\"${STORAGE_MODE}\""
-        echo "STORAGE_CLASS=\"${STORAGE_CLASS}\""
-        echo "STORAGE_SIZE=\"${STORAGE_SIZE}\""
-        echo "HOSTPATH=\"${HOSTPATH}\""
-        echo "POSTGRES_IMAGE=\"${POSTGRES_IMAGE}\""
-        echo "MYSQL_IMAGE=\"${MYSQL_IMAGE}\""
-        echo "REGISTRY_CENTER_IMAGE=\"${REGISTRY_CENTER_IMAGE}\""
-        echo "ORCHESTRATION_CENTER_IMAGE=\"${ORCHESTRATION_CENTER_IMAGE}\""
-        echo "WORKFLOW_DESIGNER_IMAGE=\"${WORKFLOW_DESIGNER_IMAGE}\""
-        echo "FRONTEND_TYPE=\"${FRONTEND_TYPE}\""
-        echo "PORTAL_IMAGE=\"${PORTAL_IMAGE}\""
-        echo "OC_ADMIN_PASSWORD=\"${OC_ADMIN_PASSWORD}\""
-        echo "REGISTRY_CHAT_MODEL=\"${REGISTRY_CHAT_MODEL}\""
-        echo "REGISTRY_CHAT_URL=\"${REGISTRY_CHAT_URL}\""
-        echo "REGISTRY_CHAT_APIKEY=\"${REGISTRY_CHAT_APIKEY}\""
-        echo "ORCH_CHAT_MODEL=\"${ORCH_CHAT_MODEL}\""
-        echo "ORCH_CHAT_URL=\"${ORCH_CHAT_URL}\""
-        echo "ORCH_CHAT_APIKEY=\"${ORCH_CHAT_APIKEY}\""
-        echo "LLM_VALIDATE=\"${LLM_VALIDATE}\""
-        echo "REGISTRY_SIGNATURE_VALIDATION_ENABLED=\"${REGISTRY_SIGNATURE_VALIDATION_ENABLED}\""
-        echo "START_AGENTS_SERVER=\"${START_AGENTS_SERVER}\""
+        write_config_line K8S_NAMESPACE "${K8S_NAMESPACE:-}"
+        write_config_line STORAGE_NODE "${STORAGE_NODE:-}"
+        write_config_line REGISTRY_NODE "${REGISTRY_NODE:-}"
+        write_config_line REGISTRY_NODE_IP "${REGISTRY_NODE_IP:-}"
+        write_config_line REGISTRY_NODEPORT "${REGISTRY_NODEPORT:-}"
+        write_config_line INSTALL_REGISTRY "${INSTALL_REGISTRY:-}"
+        write_config_line INSTALL_METALLB "${INSTALL_METALLB:-}"
+        write_config_line METALLB_POOL "${METALLB_POOL:-}"
+        write_config_line INGRESS_HOST "${INGRESS_HOST:-}"
+        write_config_line HTTPS_ENABLED "${HTTPS_ENABLED:-}"
+        write_config_line HTTPS_VERIFY_CLIENT "${HTTPS_VERIFY_CLIENT:-}"
+        write_config_line RC_TLS_SECRET "${RC_TLS_SECRET:-}"
+        write_config_line OC_TLS_SECRET "${OC_TLS_SECRET:-}"
+        write_config_line INGRESS_CLIENT_SECRET "${INGRESS_CLIENT_SECRET:-}"
+        write_config_line REGISTRY_CLIENT_SECRET "${REGISTRY_CLIENT_SECRET:-}"
+        write_config_line PUBLIC_TLS_SECRET "${PUBLIC_TLS_SECRET:-}"
+        write_config_line DB_TYPE "${DB_TYPE:-}"
+        write_config_line DB_HOST "${DB_HOST:-}"
+        write_config_line DB_PORT "${DB_PORT:-}"
+        write_config_line DB_PASSWORD "${DB_PASSWORD:-}"
+        write_config_line STORAGE_MODE "${STORAGE_MODE:-}"
+        write_config_line STORAGE_CLASS "${STORAGE_CLASS:-}"
+        write_config_line STORAGE_SIZE "${STORAGE_SIZE:-}"
+        write_config_line HOSTPATH "${HOSTPATH:-}"
+        write_config_line POSTGRES_IMAGE "${POSTGRES_IMAGE:-}"
+        write_config_line MYSQL_IMAGE "${MYSQL_IMAGE:-}"
+        write_config_line REGISTRY_CENTER_IMAGE "${REGISTRY_CENTER_IMAGE:-}"
+        write_config_line ORCHESTRATION_CENTER_IMAGE "${ORCHESTRATION_CENTER_IMAGE:-}"
+        write_config_line WORKFLOW_DESIGNER_IMAGE "${WORKFLOW_DESIGNER_IMAGE:-}"
+        write_config_line FRONTEND_TYPE "${FRONTEND_TYPE:-}"
+        write_config_line PORTAL_IMAGE "${PORTAL_IMAGE:-}"
+        write_config_line OC_ADMIN_PASSWORD "${OC_ADMIN_PASSWORD:-}"
+        write_config_line REGISTRY_CHAT_MODEL "${REGISTRY_CHAT_MODEL:-}"
+        write_config_line REGISTRY_CHAT_URL "${REGISTRY_CHAT_URL:-}"
+        write_config_line REGISTRY_CHAT_APIKEY "${REGISTRY_CHAT_APIKEY:-}"
+        write_config_line REGISTRY_EMBED_MODEL "${REGISTRY_EMBED_MODEL:-}"
+        write_config_line REGISTRY_EMBED_URL "${REGISTRY_EMBED_URL:-}"
+        write_config_line REGISTRY_EMBED_APIKEY "${REGISTRY_EMBED_APIKEY:-}"
+        write_config_line REGISTRY_RERANK_MODEL "${REGISTRY_RERANK_MODEL:-}"
+        write_config_line REGISTRY_RERANK_URL "${REGISTRY_RERANK_URL:-}"
+        write_config_line REGISTRY_RERANK_APIKEY "${REGISTRY_RERANK_APIKEY:-}"
+        write_config_line ORCH_CHAT_MODEL "${ORCH_CHAT_MODEL:-}"
+        write_config_line ORCH_CHAT_URL "${ORCH_CHAT_URL:-}"
+        write_config_line ORCH_CHAT_APIKEY "${ORCH_CHAT_APIKEY:-}"
+        write_config_line ORCH_EMBED_MODEL "${ORCH_EMBED_MODEL:-}"
+        write_config_line ORCH_EMBED_URL "${ORCH_EMBED_URL:-}"
+        write_config_line ORCH_EMBED_APIKEY "${ORCH_EMBED_APIKEY:-}"
+        write_config_line ORCH_RERANK_MODEL "${ORCH_RERANK_MODEL:-}"
+        write_config_line ORCH_RERANK_URL "${ORCH_RERANK_URL:-}"
+        write_config_line ORCH_RERANK_APIKEY "${ORCH_RERANK_APIKEY:-}"
+        write_config_line ORCH_A2AT_MODEL "${ORCH_A2AT_MODEL:-}"
+        write_config_line ORCH_A2AT_BASE_URL "${ORCH_A2AT_BASE_URL:-}"
+        write_config_line ORCH_A2AT_APIKEY "${ORCH_A2AT_APIKEY:-}"
+        write_config_line LLM_MODE "${LLM_MODE:-}"
+        write_config_line LLM_HANDOFF_FILE "${LLM_HANDOFF_FILE:-}"
+        write_config_line LLM_VALIDATE "${LLM_VALIDATE:-}"
+        write_config_line REGISTRY_SIGNATURE_VALIDATION_ENABLED "${REGISTRY_SIGNATURE_VALIDATION_ENABLED:-}"
+        write_config_line START_AGENTS_SERVER "${START_AGENTS_SERVER:-}"
     } >"$file"
     )
     chmod 600 "$file"

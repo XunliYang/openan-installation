@@ -26,6 +26,7 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/orchestration-center/configmap.yaml") . | sha256sum }}
         checksum/models: {{ include (print $.Template.BasePath "/orchestration-center/models.yaml") . | sha256sum }}
+        checksum/llm: {{ default "" $c.llmRevision | toString | sha256sum }}
     spec:
       {{- include "openan.probeHostAliases" (dict "component" "orchestration" "config" $c) | nindent 6 }}
       terminationGracePeriodSeconds: 120
@@ -88,13 +89,20 @@ spec:
               key: db-password
               {{- end }}
         {{- range $cap, $model := $c.llm }}
-        {{- if and $model.model (not $model.keyless) (or $model.existingSecret $model.apiKey) }}
+        {{- if or $model.existingSecret $model.apiKey }}
         - name: LLM_{{ upper $cap }}_API_KEY
           valueFrom:
             secretKeyRef:
               name: {{ default "orchestration-center-secret" $model.existingSecret }}
               key: {{ ternary $model.existingSecretKey (printf "llm-%s-api-key" $cap) (not (empty $model.existingSecret)) }}
         {{- end }}
+        {{- end }}
+        {{- if $c.a2atLlm.existingSecret }}
+        - name: A2AT_LLM_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $c.a2atLlm.existingSecret }}
+              key: {{ $c.a2atLlm.existingSecretKey }}
         {{- end }}
         startupProbe:
           {{- toYaml $c.startupProbe | nindent 10 }}

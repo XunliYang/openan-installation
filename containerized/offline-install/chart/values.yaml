@@ -151,24 +151,26 @@ registry:
   # Validate JWS signatures on AgentCards (server.conf signature_validation_enabled).
   # Offline installs serve plain HTTP; keep false unless agents sign their cards.
   signatureValidationEnabled: false
+  modelsConfigMap: ""  # Existing ConfigMap with models.yaml; otherwise llm entries below
+  llmRevision: ""  # Non-secret revision: change to roll Pods after updating external models ConfigMap or LLM key Secret
   # LLM configuration for registry-center
   llm:
     chat:
       model: "your-chat-model"
       url: "https://your-llm-provider.com/v1/chat/completions"
-      apiKey: "your-api-key"
+      apiKey: ""
       existingSecret: ""
       existingSecretKey: "registry-llm-chat-api-key"
     embed:
-      model: "your-embed-model"
-      url: "https://your-llm-provider.com/v1/embeddings"
-      apiKey: "your-api-key"
+      model: ""
+      url: ""
+      apiKey: ""
       existingSecret: ""
       existingSecretKey: "registry-llm-embed-api-key"
     rerank:
-      model: "your-rerank-model"
-      url: "https://your-llm-provider.com/v1/rerank"
-      apiKey: "your-api-key"
+      model: ""
+      url: ""
+      apiKey: ""
       existingSecret: ""
       existingSecretKey: "registry-llm-rerank-api-key"
   # VectorDB (optional, Milvus)
@@ -222,6 +224,7 @@ registry:
 # =============================================================================
 orchestration:
   modelsConfigMap: ""  # Existing complete models.yaml; bypass the shortcuts below.
+  llmRevision: ""  # Non-secret revision: change to roll Pods after updating external models ConfigMap or LLM key Secret
   runtimeSecret: ""  # Optional model-provider credentials for an external model file.
   persistence:
     existingClaim: ""
@@ -288,7 +291,7 @@ orchestration:
     chat:
       model: "your-chat-model"
       url: "https://your-llm-provider.com/v1/chat/completions"
-      apiKey: "your-api-key"
+      apiKey: ""
       existingSecret: ""
       existingSecretKey: "orchestration-llm-chat-api-key"
     embed:
@@ -305,6 +308,15 @@ orchestration:
       existingSecret: ""
       existingSecretKey: "orchestration-llm-rerank-api-key"
       keyless: false
+  # A2A-T SDK LLM used by workflow negotiation/execution — independent of
+  # llm.chat. The API key belongs in runtimeSecret as A2AT_LLM_API_KEY or in
+  # a dedicated existingSecret/existingSecretKey.
+  a2atLlm:
+    provider: ""  # keep "openai": other names are backend-only registrations
+    model: ""
+    baseUrl: ""
+    existingSecret: ""
+    existingSecretKey: "orchestration-a2at-api-key"
   # Resource limits
   resources:
     requests:

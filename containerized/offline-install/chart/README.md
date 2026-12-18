@@ -24,19 +24,19 @@ Helm Chart for deploying the OpenAN platform on Kubernetes.
 ## File Structure
 
 ```
-openan-chart/
+chart/
 ├── Chart.yaml
 ├── values.yaml
 └── templates/
     ├── _helpers.tpl
     ├── ingress.yaml
     ├── NOTES.txt
-    ├── postgres/
+    ├── validate.yaml
+    ├── database/
+    │   ├── init/
+    │   ├── statefulset.yaml
     │   ├── storage.yaml
-    │   └── statefulset.yaml
-    ├── mysql/
-    │   ├── storage.yaml
-    │   └── statefulset.yaml
+    │   └── validate.yaml
     ├── registry-center/
     │   ├── configmap.yaml
     │   ├── deployment.yaml
@@ -73,24 +73,31 @@ the release when absent, applies the values when present):
 # Secrets the platform needs and points every image at your registry.
 # Replace <REG_HOST> with your registry host:port first.
 cp example.values.yaml values-custom.yaml
-helm upgrade --install openan ./openan-chart -n openan --create-namespace \
+helm upgrade --install openan ./chart -n openan --create-namespace \
     -f values-custom.yaml
 
 # Default configuration from values.yaml
-helm upgrade --install openan ./openan-chart -n openan --create-namespace
+helm upgrade --install openan ./chart -n openan --create-namespace
 
-# Command-line overrides
-helm upgrade --install openan ./openan-chart -n openan --create-namespace \
+# Command-line overrides (dedicated LLM key Secret, never inline apiKey)
+helm upgrade --install openan ./chart -n openan --create-namespace \
   --set database.password=your-password \
-  --set registry.llm.chat.apiKey=sk-xxx \
-  --set orchestration.llm.chat.apiKey=sk-yyy
+  --set registry.llm.chat.existingSecret=openan-rc-llm-keys-rev-0000000000000001 \
+  --set registry.llm.chat.existingSecretKey=registry-llm-chat-api-key \
+  --set registry.llmRevision=rev-0000000000000001
 
 # Custom image registry
-helm upgrade --install openan ./openan-chart -n openan --create-namespace \
+helm upgrade --install openan ./chart -n openan --create-namespace \
   --set registry.image.repository=harbor.example.com/openan/registry-center \
   --set orchestration.image.repository=harbor.example.com/openan/orchestration-center \
   --set frontend.image.repository=harbor.example.com/openan/openan-portal
 ```
+
+The chart renders fixed model ConfigMaps `registry-center-models` and
+`orchestration-center-models` unless `registry.modelsConfigMap` /
+`orchestration.modelsConfigMap` points at an existing complete `models.yaml`;
+LLM API keys come from dedicated Secrets (see
+[LLM configuration](#llm-configuration-model-configmaps-and-key-secrets)).
 
 > Pure-Helm deployments from an offline bundle still require the
 > prerequisites `install.sh` would handle: a reachable image registry,
@@ -148,46 +155,32 @@ kubectl -n openan port-forward svc/openan-frontend 8080:80
 | `https.enabled` | Serve registry/orchestration over HTTPS in-cluster (installer default) | `false` |
 | `https.verifyClient` | Require client certificates (mTLS) on registry | `false` |
 
-### PostgreSQL
+### Database (unified contract)
+
+`database.type` selects the backend. A type present in `database.backends`
+(currently `postgresql` and `mysql`) is bundled and rendered from its
+descriptor; any other lowercase type (for example `gauss`) is an external
+database and requires `database.host`, `database.port` and
+`database.existingSecret`.
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `postgresql.enabled` | Enable built-in PostgreSQL | `true` |
-| `postgresql.externalHost` | External database address | `""` |
-| `postgresql.port` | Database port | `5432` |
-| `postgresql.password` | Database password | required (no default) |
-| `postgresql.existingSecret` | Reference existing Secret for password | `""` |
-| `postgresql.storage.size` | Storage size | `20Gi` |
-| `postgresql.storage.storageClassName` | StorageClass name (auto-detect if empty) | `""` |
-| `postgresql.storage.createStorageClass` | Auto-create StorageClass | `false` |
-| `postgresql.storage.createPV` | Auto-create PV | `false` |
-| `postgresql.storage.useHostPath` | Use hostPath (single-node) | `false` |
-| `postgresql.storage.hostPath` | hostPath directory | `/data/openan-postgres` |
-| `postgresql.storage.reclaimPolicy` | Reclaim policy | `Retain` |
-| `postgresql.storage.setDefault` | Set as default StorageClass | `false` |
-| `postgresql.resources.requests` | Resource requests | `cpu: 250m, memory: 256Mi` |
-| `postgresql.resources.limits` | Resource limits | `cpu: 500m, memory: 512Mi` |
-
-### MySQL (used when `database.type=mysql`)
-
-| Parameter | Description | Default |
-|-----------|-------------|---------|
-| `mysql.enabled` | Enable built-in MySQL | `false` |
-| `mysql.externalHost` | External database address | `""` |
-| `mysql.port` | Database port | `3306` |
-| `mysql.password` | Root password | required (no default) |
-| `mysql.existingSecret` | Reference existing Secret for password | `""` |
-| `mysql.image` | MySQL image | `mysql:8.4.3` |
-| `mysql.storage.size` | Storage size | `20Gi` |
-| `mysql.storage.storageClassName` | StorageClass name (auto-detect if empty) | `""` |
-| `mysql.storage.createStorageClass` | Auto-create StorageClass | `false` |
-| `mysql.storage.createPV` | Auto-create PV | `false` |
-| `mysql.storage.useHostPath` | Use hostPath (single-node) | `false` |
-| `mysql.storage.hostPath` | hostPath directory | `/data/openan-mysql` |
-| `mysql.storage.reclaimPolicy` | Reclaim policy | `Retain` |
-| `mysql.storage.setDefault` | Set as default StorageClass | `false` |
-| `mysql.resources.requests` | Resource requests | `cpu: 250m, memory: 512Mi` |
-| `mysql.resources.limits` | Resource limits | `cpu: 1000m, memory: 1Gi` |
+| `database.type` | Bundled (`postgresql`, `mysql`) or external lowercase type | `postgresql` |
+| `database.host` | External database host | `""` |
+| `database.port` | External database port (`null` = bundled descriptor default) | `null` |
+| `database.existingSecret` | Secret carrying the DB credential (bundled: descriptor key; external: `database.passwordKey`) | `""` |
+| `database.password` | Inline evaluation fallback, required when `existingSecret` is empty | `""` |
+| `database.passwordKey` | Existing-secret key for external types | `password` |
+| `database.storage.size` | Storage size | `20Gi` |
+| `database.storage.storageClassName` | StorageClass name | `""` |
+| `database.storage.createStorageClass` | Auto-create StorageClass | `false` |
+| `database.storage.createPV` | Auto-create PV | `false` |
+| `database.storage.useHostPath` | Use hostPath (single-node) | `false` |
+| `database.storage.hostPath` | hostPath override (empty = backend descriptor default) | `""` |
+| `database.storage.nodeName` | Node for local PV affinity | `""` |
+| `database.storage.reclaimPolicy` | Reclaim policy | `Retain` |
+| `database.storage.setDefault` | Mark StorageClass as default | `false` |
+| `database.backends.<type>.image` | Bundled database image | `postgres:15-alpine` / `mysql:8.4.3` |
 
 ### Registry Center
 
@@ -200,16 +193,23 @@ kubectl -n openan port-forward svc/openan-frontend 8080:80
 | `registry.image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `registry.port` | Service port | `5000` |
 | `registry.signatureValidationEnabled` | Validate JWS signatures on AgentCards (`REGISTRY_SIGNATURE_VALIDATION_ENABLED`) | `false` |
+| `registry.modelsConfigMap` | Existing ConfigMap with `models.yaml`; when set, the chart does not render `registry-center-models` and Pods mount this name | `""` |
+| `registry.llmRevision` | Non-secret revision; change to roll Pods (`checksum/llm`) after updating an external models ConfigMap or LLM key Secret | `""` |
 | `registry.llm.chat.model` | Chat model | `your-chat-model` |
 | `registry.llm.chat.url` | Chat API URL | `https://your-llm-provider.com/v1/chat/completions` |
-| `registry.llm.chat.apiKey` | Chat API Key | `your-api-key` |
-| `registry.llm.chat.existingSecret` | Reference existing Secret | `""` |
-| `registry.llm.embed.model` | Embed model | `your-embed-model` |
-| `registry.llm.embed.url` | Embed API URL | `https://your-llm-provider.com/v1/embeddings` |
-| `registry.llm.embed.apiKey` | Embed API Key | `your-api-key` |
-| `registry.llm.rerank.model` | Rerank model | `your-rerank-model` |
-| `registry.llm.rerank.url` | Rerank API URL | `https://your-llm-provider.com/v1/rerank` |
-| `registry.llm.rerank.apiKey` | Rerank API Key | `your-api-key` |
+| `registry.llm.chat.apiKey` | Inline Chat API key fallback (default empty; prefer a dedicated Secret) | `""` |
+| `registry.llm.chat.existingSecret` | Dedicated Secret containing the Chat API key | `""` |
+| `registry.llm.chat.existingSecretKey` | Key in `existingSecret`; required when `existingSecret` is set | `registry-llm-chat-api-key` |
+| `registry.llm.embed.model` | Embed model (optional; empty disables) | `""` |
+| `registry.llm.embed.url` | Embed API URL (optional; empty disables) | `""` |
+| `registry.llm.embed.apiKey` | Inline Embed API key fallback | `""` |
+| `registry.llm.embed.existingSecret` | Dedicated Secret containing the Embed API key | `""` |
+| `registry.llm.embed.existingSecretKey` | Key in `existingSecret`; required when `existingSecret` is set | `registry-llm-embed-api-key` |
+| `registry.llm.rerank.model` | Rerank model (optional; empty disables) | `""` |
+| `registry.llm.rerank.url` | Rerank API URL (optional; empty disables) | `""` |
+| `registry.llm.rerank.apiKey` | Inline Rerank API key fallback | `""` |
+| `registry.llm.rerank.existingSecret` | Dedicated Secret containing the Rerank API key | `""` |
+| `registry.llm.rerank.existingSecretKey` | Key in `existingSecret`; required when `existingSecret` is set | `registry-llm-rerank-api-key` |
 | `registry.vectordb.enabled` | Enable VectorDB (Milvus) | `false` |
 | `registry.vectordb.host` | VectorDB address | `""` |
 | `registry.vectordb.port` | VectorDB port | `19530` |
@@ -239,14 +239,29 @@ kubectl -n openan port-forward svc/openan-frontend 8080:80
 | `orchestration.ingressClientSecret` | Ingress upstream client material (tls.crt, tls.key, ca.crt) for backend verification/mTLS | `""` |
 | `orchestration.clientVerifyServer` | Verify the registry server certificate on OC->RC outbound TLS | `false` |
 | `orchestration.registryClientSecret` | OC->RC client material: trust.cer (+ client.cer, client_key.pem for mTLS) | `""` |
+| `orchestration.modelsConfigMap` | Existing complete `models.yaml` ConfigMap; when set, the chart does not render `orchestration-center-models` and Pods mount this name | `""` |
+| `orchestration.llmRevision` | Non-secret revision; change to roll Pods (`checksum/llm`) after updating an external models ConfigMap or LLM key Secret | `""` |
+| `orchestration.runtimeSecret` | Optional Secret env for provider credentials / `A2AT_LLM_API_KEY` | `""` |
 | `orchestration.llm.chat.model` | Chat model | `your-chat-model` |
 | `orchestration.llm.chat.url` | Chat API URL | `https://your-llm-provider.com/v1/chat/completions` |
-| `orchestration.llm.chat.apiKey` | Chat API Key | `your-api-key` |
-| `orchestration.llm.chat.existingSecret` | Reference existing Secret | `""` |
-| `orchestration.llm.embed.model` | Embed model (workflow semantic retrieval) | `""` |
-| `orchestration.llm.embed.url` | Embed API URL | `""` |
-| `orchestration.llm.rerank.model` | Rerank model (optional, top-N retrieval) | `""` |
-| `orchestration.llm.rerank.url` | Rerank API URL | `""` |
+| `orchestration.llm.chat.apiKey` | Inline Chat API key fallback (default empty; prefer a dedicated Secret) | `""` |
+| `orchestration.llm.chat.existingSecret` | Dedicated Secret containing the Chat API key | `""` |
+| `orchestration.llm.chat.existingSecretKey` | Key in `existingSecret`; required when `existingSecret` is set | `orchestration-llm-chat-api-key` |
+| `orchestration.llm.embed.model` | Embed model (workflow semantic retrieval; optional, empty disables) | `""` |
+| `orchestration.llm.embed.url` | Embed API URL (optional, empty disables) | `""` |
+| `orchestration.llm.embed.apiKey` | Inline Embed API key fallback | `""` |
+| `orchestration.llm.embed.existingSecret` | Dedicated Secret containing the Embed API key | `""` |
+| `orchestration.llm.embed.existingSecretKey` | Key in `existingSecret`; required when `existingSecret` is set | `orchestration-llm-embed-api-key` |
+| `orchestration.llm.rerank.model` | Rerank model (optional top-N retrieval; empty disables) | `""` |
+| `orchestration.llm.rerank.url` | Rerank API URL (optional, empty disables) | `""` |
+| `orchestration.llm.rerank.apiKey` | Inline Rerank API key fallback | `""` |
+| `orchestration.llm.rerank.existingSecret` | Dedicated Secret containing the Rerank API key | `""` |
+| `orchestration.llm.rerank.existingSecretKey` | Key in `existingSecret`; required when `existingSecret` is set | `orchestration-llm-rerank-api-key` |
+| `orchestration.a2atLlm.provider` | A2A-T SDK negotiation LLM provider (use `openai`) | `""` |
+| `orchestration.a2atLlm.model` | A2A-T SDK negotiation model (empty disables) | `""` |
+| `orchestration.a2atLlm.baseUrl` | A2A-T SDK base URL | `""` |
+| `orchestration.a2atLlm.existingSecret` | Dedicated Secret containing the A2A-T API key | `""` |
+| `orchestration.a2atLlm.existingSecretKey` | Key in `existingSecret`; required when `existingSecret` is set | `orchestration-a2at-api-key` |
 | `orchestration.hpa.enabled` | Enable HPA | `false` |
 | `orchestration.hpa.minReplicas` | Minimum replicas | `1` |
 | `orchestration.hpa.maxReplicas` | Maximum replicas | `10` |
@@ -283,25 +298,88 @@ kubectl -n openan port-forward svc/openan-frontend 8080:80
 | `ingress.tls.enabled` | Enable TLS | `false` |
 | `ingress.tls.secretName` | TLS Secret name | `openan-tls` |
 
+### LLM configuration, model ConfigMaps and key Secrets
+
+- **Model ConfigMaps:** the chart renders fixed ConfigMaps
+  `registry-center-models` and `orchestration-center-models` unless
+  `registry.modelsConfigMap` / `orchestration.modelsConfigMap` supplies an
+  external complete `models.yaml`. `models.yaml` comes from canonical
+  `registry.llm` / `orchestration.llm` entries for `chat`, `embed` and
+  `rerank`; optional embed/rerank have empty model/url defaults and are omitted
+  when `model` is empty. When an external `modelsConfigMap` is set, the chart
+  does not render the default ConfigMap and Pods mount the named ConfigMap.
+- **Providers:** the `llm.*` shortcut values support `openai_compatible`
+  (default) and `openai`; use an external `modelsConfigMap` for other
+  providers or auth extensions.
+- **API keys:** `apiKey` defaults empty and is only an evaluation fallback.
+  Canonical configured keys use dedicated
+  `<component>.llm.<capability>.existingSecret` and `existingSecretKey`,
+  injected into Pods as `LLM_<CAPABILITY>_API_KEY`. Default
+  `existingSecretKey` values are `registry-llm-<capability>-api-key` and
+  `orchestration-llm-<capability>-api-key`. When `existingSecret` is set,
+  `existingSecretKey` is required and must be non-empty; the chart fails
+  rendering with
+  `<component>.llm.<capability>.existingSecretKey is required when existingSecret is set`
+  if it is empty or missing.
+- **Dedicated revisioned Secrets:** the installers create
+  `<release>-rc-llm-keys-rev-<16 hex>` and
+  `<release>-oc-llm-keys-rev-<16 hex>` containing keys
+  `registry-llm-<capability>-api-key`,
+  `orchestration-llm-<capability>-api-key`, and the dedicated A2AT key
+  `orchestration-a2at-api-key`. One component Secret may carry all capability
+  keys; each capability references its own key via `existingSecretKey`.
+- **A2A-T SDK negotiation LLM (orchestration only):** configure
+  `orchestration.a2atLlm.provider/model/baseUrl` and
+  `orchestration.a2atLlm.existingSecret` /
+  `orchestration.a2atLlm.existingSecretKey` (dedicated key
+  `orchestration-a2at-api-key`). `existingSecretKey` is required whenever
+  `existingSecret` is set (validated at render time). It is independent of
+  `models.yaml`.
+- **Pod rollout:** subPath model mounts and env Secret refs are not
+  hot-reloaded. Change `registry.llmRevision` / `orchestration.llmRevision` to
+  change the Deployment `checksum/llm` annotation and roll the affected Pods
+  after updating an external models ConfigMap or key Secret.
+- **Deprecated resources, cleanup and rollback:** after an installer Helm
+  upgrade, superseded revisioned LLM Secrets and adopted legacy model
+  ConfigMaps are marked `deprecated`, not deleted, so `helm rollback` can
+  restore earlier revisions. Explicit cleanup:
+
+  ```bash
+  python3 scripts/lib/llm_contract.py cleanup \
+    --namespace openan --release openan --installer offline --dry-run
+  python3 scripts/lib/llm_contract.py cleanup \
+    --namespace openan --release openan --installer offline
+  ```
+
+  `cleanup-legacy` is an alias with the same arguments; from the source tree
+  use `containerized/common/llm_contract.py`. Cleanup deletes only deprecated
+  installer-owned resources attributable to the selected release/installer —
+  canonical revisioned LLM Secrets, legacy `<release>-llm-keys`, known default
+  `openan-llm-keys` only for release `openan`, and release-prefixed ConfigMaps
+  `<release>-...`; it checks unified ownership, refuses operator-owned/foreign
+  resources, skips unprefixed legacy model ConfigMaps with a warning for manual
+  cleanup, leaves active resources untouched, and disables rollback to cleaned
+  revisions.
+
 ## Deployment Scenarios
 
 ### Production
 
 ```bash
-helm upgrade --install openan-prod ./openan-chart --namespace openan-prod --create-namespace -f values-prod.yaml
+helm upgrade --install openan-prod ./chart --namespace openan-prod --create-namespace -f values-prod.yaml
 ```
 
 ### Registry Only
 
 ```bash
-helm upgrade --install openan ./openan-chart -n openan --create-namespace \
+helm upgrade --install openan ./chart -n openan --create-namespace \
   --set orchestration.enabled=false --set frontend.enabled=false
 ```
 
 ### External Database
 
 ```bash
-helm upgrade --install openan ./openan-chart -n openan --create-namespace \
+helm upgrade --install openan ./chart -n openan --create-namespace \
   --set database.type=gauss \
   --set database.host=db.example.com \
   --set database.port=5432 \
@@ -312,7 +390,7 @@ helm upgrade --install openan ./openan-chart -n openan --create-namespace \
 ### MySQL Backend (bundled)
 
 ```bash
-helm upgrade --install openan ./openan-chart -n openan --create-namespace \
+helm upgrade --install openan ./chart -n openan --create-namespace \
   --set database.type=mysql \
   --set database.existingSecret=openan-db-credentials
 ```
@@ -321,13 +399,19 @@ helm upgrade --install openan ./openan-chart -n openan --create-namespace \
 
 ```bash
 # Upgrade
-helm upgrade openan ./openan-chart -n openan -f values.yaml
+helm upgrade openan ./chart -n openan -f values.yaml
 
-# Upgrade with --reuse-values (only override specified fields)
-helm upgrade openan ./openan-chart -n openan --reuse-values \
-  --set registry.llm.chat.apiKey="new-key"
+# Rotate an LLM key: create a new dedicated Secret, update the reference and
+# llmRevision so Pods roll; do not delete old Secrets needed for helm rollback.
+kubectl -n openan create secret generic openan-rc-llm-keys-rev-0000000000000001 \
+  --from-literal=registry-llm-chat-api-key="<new-key>"
+helm upgrade openan ./chart -n openan --reuse-values \
+  --set registry.llm.chat.existingSecret=openan-rc-llm-keys-rev-0000000000000001 \
+  --set registry.llm.chat.existingSecretKey=registry-llm-chat-api-key \
+  --set registry.llmRevision=rev-0000000000000001
 
-# Rollback
+# Rollback (deprecated installer-owned LLM resources remain until explicit
+# cleanup; cleanup disables rollback to cleaned revisions)
 helm history openan -n openan
 helm rollback openan 1 -n openan
 
@@ -449,8 +533,15 @@ registry:
   and defaults to the openan-portal image (`frontend.type=portal`). Set
   `FRONTEND_TYPE=workflow-designer` to keep the legacy frontend.
 - A new `/api/registry` ingress route exposes the registry API directly.
-- The chart now generates and mounts a full `models.yaml` (chat + embed/rerank
-  for registry) from the `*.llm.*` values; secrets stay in env vars.
+- The chart renders fixed `registry-center-models` and
+  `orchestration-center-models` ConfigMaps from canonical
+  `registry.llm` / `orchestration.llm` values (chat, embed, optional rerank,
+  plus orchestration A2AT via `orchestration.a2atLlm`), or mounts an external
+  `modelsConfigMap`. LLM keys use dedicated `existingSecret`/`existingSecretKey`
+  references; installers create revisioned `<release>-rc-llm-keys-rev-<16 hex>`
+  / `<release>-oc-llm-keys-rev-<16 hex>` Secrets. Superseded Secrets and
+  adopted legacy model ConfigMaps are kept deprecated for `helm rollback` until
+  explicit cleanup, which disables rollback to cleaned revisions.
 - `orchestration.admin.initialPassword` seeds the portal login account.
 
 ## Related Documentation

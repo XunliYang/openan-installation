@@ -44,8 +44,80 @@ prompt (`--tag` with `--registry-release` and `--orchestration-release`,
     - *external SQL*: type/host/port; the type passes through to the services verbatim, so the services must support it; the databases/users must already exist.
   - **Storage** (not asked) — picks the cluster's default StorageClass and falls back automatically to node-pinned local hostPath PVs (single-node) when none exists.
   - **HTTPS entry** (not asked) — with HTTPS enabled, the wizard discovers the external entry automatically: the ingress-nginx LoadBalancer VIP when a MetalLB pool assigned one (access `https://<VIP>/`), otherwise the first node IP (access `https://<node-IP>:<NodePort>/` after the NodePort patch below). Both addresses are signed into the certificate SAN and the entry IP becomes the Ingress host (the chart renders a catch-all rule — Kubernetes rejects IP hosts in rules[]). DNS-name routing stays a reviewed-values feature for production.
-  - **Secret handling** — secrets go only to Kubernetes Secrets via kubectl stdin; the wizard writes just the non-secret `deployment.generated.json` and never overwrites existing files or Secrets. Failures print the concrete reason (never secret values).
-  - **Interrupted run?** Simply re-run the wizard: Secrets/ConfigMaps from the previous run are labelled `openan-online-installer` and reused — entries made on the re-run are NOT applied (delete a Secret first to change a credential) — while objects created outside the wizard are still refused. Re-running when `deployment.generated.json` already exists asks whether to regenerate it (default keeps the file and prints the `--values` re-deploy command).
+  - **Secret handling** — secrets go only to Kubernetes Secrets via kubectl stdin; the wizard writes just the non-secret `deployment.generated.json` and never overwrites existing value files. Wizard-created objects carry the unified installer ownership metadata (`app.kubernetes.io/managed-by: openan-installer` label and `openan.kubernetes.io/installer: online` annotation): runtime/database/admin/credential/TLS Secrets are reused on a re-run; the Chart renders model ConfigMaps from canonical values; a `now` LLM run creates a new revisioned dedicated LLM key Secret. Objects created outside the wizard or with conflicting ownership (including Helm resources belonging to another release) are refused. Legacy `openan-online-installer`-labelled resources are accepted only as input to the one-time `migrate-legacy` command, never by normal re-runs.
+  - **Interrupted run?** Simply re-run the wizard: wizard-labelled Secrets/ConfigMaps are adopted (ordinary credentials keep their previous values; the LLM step below controls whether LLM settings are rebuilt, kept or cleared), while objects created outside the wizard are still refused. Re-running when `deployment.generated.json` already exists asks whether to regenerate it (default keeps the file and prints the `--values` re-deploy command).
+
+#### LLM configuration on rerun: now / keep / clear
+
+Re-run `./install.sh` (answer yes to regenerate `deployment.generated.json` when asked). In **Step 4 (LLM Configuration)** choose one of:
+
+- **now** — default on a fresh install (existing releases default to `keep`). Collects chat per enabled component, optional embed/rerank per component, and orchestration's optional A2A-T SDK negotiation model (A2AT). It creates new dedicated revisioned Secrets `<release>-rc-llm-keys-rev-<16 hex>` and `<release>-oc-llm-keys-rev-<16 hex>` (keys `registry-llm-<capability>-api-key`, `orchestration-llm-<capability>-api-key`, and the dedicated A2AT key `orchestration-a2at-api-key`). The Chart renders fixed model ConfigMaps `registry-center-models` / `orchestration-center-models` from the canonical values, and the new `registry.llmRevision` / `orchestration.llmRevision` rolls the affected Deployments. Use `now` to change models/URLs or rotate LLM API keys — do not delete any Secret (including the runtime Secrets or any LLM key Secret) to rotate LLM credentials.
+- **keep** — preserves the existing LLM model/URL values, secret references, `existingSecretKey`s, A2AT settings and `llmRevision`; creates no new LLM Secret. Requires previous canonical values (or a `migrate-legacy` handoff).
+- **clear** — explicitly renders the Chart placeholder models (`your-chat-model` / placeholder URL), clears LLM secret references and `llmRevision`, and creates no LLM Secret. On a fresh install `clear` means "skip LLM setup for now" (configure later with `now`).
+
+Supported capabilities are chat, embed and rerank for both registry and orchestration; orchestration additionally supports the A2AT SDK negotiation model. Embed/rerank are optional per component and are disabled when their model, URL and key are empty. The A2AT key is dedicated (`orchestration-a2at-api-key`) inside the orchestration revisioned Secret, separate from chat/embed/rerank keys.
+
+An LLM change touches only the LLM Secrets, the Chart-rendered model ConfigMaps and `llmRevision`/Deployment rolls. Runtime Secrets (`<release>-rc-runtime`, `<release>-oc-runtime`), database/admin/credential/TLS Secrets are reused and untouched; replacing or rotating LLM configuration does not regenerate the admin password, integration keys, registry access token, database credentials or TLS material.
+
+After a successful Helm upgrade the installer marks superseded revisioned LLM Secrets deprecated instead of deleting them, so `helm rollback` can still reference them. Physical cleanup is explicit (see below) and disables rollback to cleaned revisions.
+
+For reviewed `--values`/native Helm deployments, create the dedicated key Secret(s) yourself, set canonical `registry.llm.<capability>.model/url/existingSecret/existingSecretKey` and `orchestration.llm...` (or `orchestration.a2atLlm.provider/model/baseUrl/existingSecret/existingSecretKey`; `existingSecretKey` is required whenever `existingSecret` is set) so the Chart renders the models ConfigMaps, then change `registry.llmRevision` / `orchestration.llmRevision` to roll Pods after updating an external models ConfigMap or key Secret. `install.sh --values` is non-interactive: it only lints and runs `helm upgrade --install`; it does not run the wizard, create revisioned LLM Secrets, or retire old LLM revisions. Supply canonical values/Secrets yourself and invoke cleanup explicitly when retiring revisions. Likewise `helm upgrade --reuse-values` does not apply new model/URL/secret/`llmRevision` fields unless you explicitly supply the complete canonical LLM block, and it does not retire old revisions.
+
+#### Migrating from the legacy installer (one-time)
+
+Online and offline installers share one LLM contract and unified ownership metadata. There is no downgrade or mixed old/new installer support: do not run old installer scripts or old charts against a release managed by this line, and do not downgrade to the old installer after upgrading.
+
+Legacy installers used old labels (`openan-online-installer` / `openan-offline-installer`) and a shared legacy LLM Secret layout (offline: `openan-llm-keys` with keys such as `registry-chat` / `orch-chat`; online: LLM keys stored in `<release>-rc-runtime` / `<release>-oc-runtime`). Those names are migration inputs only; normal runs use unified metadata and revisioned Secrets and refuse operator-owned or foreign resources.
+
+Run `migrate-legacy` once, reviewing first with `--dry-run`:
+
+```bash
+# Online source tree (online installer):
+KUBECTL_BIN=<kubectl> python3 containerized/common/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer online \
+  --helm-bin <helm> --dry-run
+KUBECTL_BIN=<kubectl> python3 containerized/common/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer online \
+  --helm-bin <helm> --handoff <path>
+
+# Offline bundle (on the offline machine; use its bundled kubectl/helm):
+KUBECTL_BIN=<bundle>/deps/bin/kubectl-linux-<arch> \
+  python3 <bundle>/scripts/lib/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer offline \
+  --helm-bin <bundle>/deps/bin/helm-linux-<arch> --dry-run
+KUBECTL_BIN=<bundle>/deps/bin/kubectl-linux-<arch> \
+  python3 <bundle>/scripts/lib/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer offline \
+  --helm-bin <bundle>/deps/bin/helm-linux-<arch> --handoff <path>
+```
+
+Required flags: `--namespace`, `--release`, `--installer online|offline`, `--helm-bin <helm>` (default `helm`), `--dry-run`, and `--handoff <path>` (apply mode). `KUBECTL_BIN` selects the kubectl used by the shared module (offline `install.sh` exports its resolved bundled kubectl automatically; standalone commands set it explicitly). The handoff file is non-secret JSON written with mode 0600; on POSIX, loading an existing handoff requires mode exactly 0600 (`chmod 600 <path>`). The command creates the new revisioned Secrets, adopts legacy-labelled installer resources (marking old shared LLM Secrets/model ConfigMaps deprecated) and writes the handoff; it refuses Helm ownership conflicts — remediate those through Helm, not by deleting operator resources.
+
+Then rerun the installer choosing **keep**:
+
+- Online: `./install.sh --llm-handoff <path>` (or `LLM_HANDOFF_FILE=<path> ./install.sh`), then answer **keep** at the LLM step. The flag and environment variable are interactive-mode only; `--values` ignores them.
+- Offline: set `LLM_HANDOFF_FILE=<path>` in `config.env` and `LLM_MODE="keep"` (or omit `LLM_MODE` on an existing release with no LLM model fields), then run `scripts/install.sh --config config.env`. After a successful upgrade the installer clears the persisted `LLM_HANDOFF_FILE`; canonical Helm values take precedence afterwards. The handoff is ignored when canonical Helm values are already present, and ignored for `configure`/`clear`.
+
+#### Explicit cleanup of deprecated resources
+
+Superseded revisioned LLM Secrets and legacy model ConfigMaps adopted as deprecated are kept after a successful Helm upgrade so `helm rollback` can restore earlier revisions. They are never deleted by a normal install/rerun. Delete them only with the explicit cleanup command (preview with `--dry-run`):
+
+```bash
+# Online source tree:
+KUBECTL_BIN=<kubectl> python3 containerized/common/llm_contract.py cleanup \
+  --namespace <namespace> --release <release> --installer online --dry-run
+KUBECTL_BIN=<kubectl> python3 containerized/common/llm_contract.py cleanup \
+  --namespace <namespace> --release <release> --installer online
+
+# Offline bundle:
+KUBECTL_BIN=<bundle>/deps/bin/kubectl-linux-<arch> \
+  python3 <bundle>/scripts/lib/llm_contract.py cleanup \
+  --namespace <namespace> --release <release> --installer offline --dry-run
+
+# `cleanup-legacy` is an alias with the same arguments.
+```
+
+Cleanup deletes only deprecated installer-owned Secrets/ConfigMaps matching the selected installer and `--release`; it checks unified ownership and refuses foreign/operator-owned resources. It targets canonical revisioned LLM Secrets `<release>-<rc|oc>-llm-keys-rev-<16 hex>`, legacy `<release>-llm-keys`, the known unprefixed default legacy secret `openan-llm-keys` only for release `openan`, and release-prefixed deprecated ConfigMaps `<release>-...`. Unprefixed legacy model ConfigMaps (`registry-center-models` / `orchestration-center-models`) are not attributable to a release and are skipped with a warning for manual cleanup. Active (current revision) resources are untouched. **Cleanup disables rollback to cleaned revisions**: once a deprecated Secret/ConfigMap is deleted, `helm rollback` to a revision that references it will not restore it. `uninstall.sh` invokes cleanup with warning-only failure semantics; failures are warnings, and cleanup can be rerun.
 
 - **[4/4] Deploy**
   - Prints a non-secret deployment summary (release/namespace, components, image tags, SQL, storage, models, signing, ingress host) and asks for confirmation before running `helm upgrade --install --wait`.

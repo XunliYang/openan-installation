@@ -161,6 +161,7 @@ registry:
   publicBaseUrl: ""
   extraEnv: {}  # Non-secret REGISTRY_* provider policies; secrets belong in runtimeSecret
   modelsConfigMap: ""  # Existing ConfigMap with models.yaml; otherwise llm entries below
+  llmRevision: ""  # Non-secret revision: change to roll Pods after updating external models ConfigMap or LLM key Secret
   enabled: true
   # Runtime event listeners/dispatchers are not coordinated across replicas.
   replicas: 1
@@ -190,14 +191,14 @@ registry:
       existingSecret: ""
       existingSecretKey: "registry-llm-chat-api-key"
     embed:
-      model: "your-embed-model"
-      url: "https://your-llm-provider.com/v1/embeddings"
+      model: ""
+      url: ""
       apiKey: ""
       existingSecret: ""
       existingSecretKey: "registry-llm-embed-api-key"
     rerank:
-      model: "your-rerank-model"
-      url: "https://your-llm-provider.com/v1/rerank"
+      model: ""
+      url: ""
       apiKey: ""
       existingSecret: ""
       existingSecretKey: "registry-llm-rerank-api-key"
@@ -279,6 +280,7 @@ orchestration:
   clientVerifyServer: true
   registryClientSecret: ""  # Optional trust.cer, client.cer, client_key.pem
   modelsConfigMap: ""
+  llmRevision: ""  # Non-secret revision: change to roll Pods after updating external models ConfigMap or LLM key Secret
   tls:
     enabled: false
     verifyClient: false
@@ -330,11 +332,14 @@ orchestration:
       existingSecretKey: "orchestration-llm-rerank-api-key"
       keyless: false
   # A2A-T SDK LLM used by workflow negotiation/execution — independent of
-  # llm.chat. The API key belongs in runtimeSecret as A2AT_LLM_API_KEY.
+  # llm.chat. The API key belongs in runtimeSecret as A2AT_LLM_API_KEY or in
+  # a dedicated existingSecret/existingSecretKey.
   a2atLlm:
     provider: ""  # keep "openai": other names are backend-only registrations
     model: ""
     baseUrl: ""
+    existingSecret: ""
+    existingSecretKey: "orchestration-a2at-api-key"
   # Resource limits
   resources:
     requests:

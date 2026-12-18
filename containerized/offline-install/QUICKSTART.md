@@ -83,8 +83,16 @@ data directories or set SELinux permissive.
 
 **5. An internal LLM endpoint** ([§2.9](docs/DEPENDENCIES.md#29-an-internal-llm-endpoint)) —
 OpenAN needs a chat model at run time; in an offline network this is normally
-an internal service (vLLM / MindIE / Ollama / gateway). Its model/URL/API key
-go into `config.env` (`REGISTRY_CHAT_*`, `ORCH_CHAT_*`).
+an internal service (vLLM / MindIE / Ollama / gateway). Configure the full LLM
+capabilities (chat, embed and rerank for both components, plus
+orchestration-only A2AT) in `config.env`:
+`REGISTRY_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`
+and `ORCH_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`, plus the optional
+`ORCH_A2AT_{MODEL,BASE_URL,APIKEY}`. `LLM_MODE=configure|keep|clear` controls
+reruns (see [LLM configuration](#llm-configuration-migration-and-cleanup)); no
+legacy `LLM_*_MODEL` / `LLM_*_URL` environment source is read — the Chart
+renders `models.yaml` from canonical values. Keep `config.env` at mode 0600
+because it contains passwords/API keys (`chmod 600 config.env`).
 
 ---
 
@@ -156,7 +164,8 @@ cd openan-offline-v1.0.0
 
 # 1. Configure — every option is documented inline
 cp config.env.example config.env
-vi config.env          # at minimum: METALLB_POOL, DB_PASSWORD, OC_ADMIN_PASSWORD, LLM endpoints
+chmod 600 config.env   # contains passwords/API keys; secret-bearing configs must be 0600
+vi config.env          # at minimum: METALLB_POOL, DB_PASSWORD, OC_ADMIN_PASSWORD, LLM keys/LLM_MODE
 
 # 2. Verify the environment (never changes anything)
 scripts/check-env.sh --config config.env
@@ -518,13 +527,17 @@ Notes:
   rendered; `helm get manifest openan -n openan` shows exactly what is running,
   and `--revision N` inspects older revisions (plain YAML — diff-friendly for
   audits and troubleshooting).
-- **Secrets are reused, not rotated.** `DB_PASSWORD`, `OC_ADMIN_PASSWORD` and
-  LLM API keys go into Secrets once; editing them in `config.env` does **not**
-  update an existing Secret. To rotate one, delete it and re-run:
+- **Non-LLM credentials are reused, not rotated.** `DB_PASSWORD`,
+  `OC_ADMIN_PASSWORD` and TLS Secrets stay as created; editing them in
+  `config.env` does **not** update an existing Secret. To rotate a non-LLM
+  credential, delete its Secret and re-run:
 
   ```bash
-  kubectl -n openan delete secret openan-db-credentials   # then re-run install.sh
+  kubectl -n openan delete secret openan-db-credentials   # then re-run install.sh (also openan-admin / TLS Secrets)
   ```
+
+  LLM API keys are different: do not delete a Secret to rotate them; use the
+  typed LLM keys and `LLM_MODE=configure` (see below).
 
 - **Upgrading to a new OpenAN version**: unpack the new bundle (or replace the
   image tars), keep `config.env`, update the image tags if needed and re-run
@@ -532,7 +545,145 @@ Notes:
   release is upgraded.
 - **Rollback** is available for any mistake: `helm history openan -n openan`
   shows the revisions, `helm rollback openan <revision> -n openan` restores
-  one.
+  one. Superseded revisioned LLM Secrets stay deprecated for rollback until
+  explicit cleanup; cleanup disables rollback to cleaned revisions.
+
+### LLM configuration, migration and cleanup
+
+`config.env` exposes the full LLM capability set:
+`REGISTRY_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`,
+`ORCH_{CHAT,EMBED,RERANK}_{MODEL,URL,APIKEY}`, and
+`ORCH_A2AT_{MODEL,BASE_URL,APIKEY}`. Leave model, URL and key empty to disable
+a capability (A2AT is optional and orchestration-only). There is no legacy
+`LLM_*_MODEL` / `LLM_*_URL` environment source; models come only from these
+typed keys and the Chart renders `models.yaml` from the resulting canonical
+values. Because `config.env` contains passwords and API keys, keep it at mode
+0600 (`chmod 600 config.env`); `check-env.sh` / `install.sh` refuse
+group/other-readable secret-bearing config.
+
+`LLM_MODE` controls reruns:
+
+- **configure** — read the typed LLM keys and create new dedicated revisioned
+  Secrets `<release>-rc-llm-keys-rev-<16 hex>` /
+  `<release>-oc-llm-keys-rev-<16 hex>` (release defaults to `openan`; keys
+  `registry-llm-<capability>-api-key`,
+  `orchestration-llm-<capability>-api-key`, and the dedicated A2AT key
+  `orchestration-a2at-api-key`). The Chart renders fixed model ConfigMaps
+  `registry-center-models` / `orchestration-center-models`, and the new `registry.llmRevision` /
+  `orchestration.llmRevision` rolls the affected Deployments.
+- **keep** — preserve the current LLM model/URL values, secret references,
+  `existingSecretKey`s, A2AT settings and `llmRevision`; creates no new LLM
+  Secret. Requires an existing Helm release with canonical previous values, or
+  a `migrate-legacy` handoff; a legacy release without a handoff fails with
+  migrate-legacy guidance.
+- **clear** — explicitly render Chart placeholder models (`your-chat-model` /
+  placeholder URL), clear LLM Secret references and `llmRevision`, and create
+  no LLM Secret.
+- **omitted / empty** — auto rule: if any LLM model field is set, `configure`;
+  otherwise on an existing release `keep`; on a fresh install `clear`.
+  `LLM_MODE=keep` on a fresh install is rejected.
+
+Rerunning with `configure` updates only the LLM path: database/admin/
+credentials/TLS Secrets, runtime PVCs and their data are untouched, and
+rotating LLM API keys does not regenerate other credentials. Superseded
+revisioned LLM Secrets are kept and marked deprecated after a successful Helm
+upgrade so `helm rollback` still works; they are never deleted by a normal
+rerun.
+
+Rotating LLM keys therefore means changing the `config.env` values and
+rerunning with `LLM_MODE=configure` — do not delete LLM Secrets by hand.
+Non-LLM credentials (`openan-db-credentials`, `openan-admin`, TLS Secrets) are
+still reused and are rotated by deleting the specific non-LLM Secret and
+rerunning.
+
+#### One-time migration from the old installer
+
+There is no downgrade or mixed old/new installer support: do not run old
+installer scripts/charts against a release managed by this line, and do not
+downgrade to the old installer after upgrading.
+
+Old offline installers used the legacy `openan-offline-installer` label and a
+shared `openan-llm-keys` Secret with keys such as `registry-chat` /
+`orch-chat` (plus legacy model ConfigMaps). Those names are migration inputs
+only: normal runs use unified ownership metadata and revisioned Secrets, and
+refuse operator-owned/foreign resources.
+
+Run the one-time migration with `--dry-run` first, then write the handoff:
+
+```bash
+# In the unpacked offline bundle (uses the bundled binaries):
+KUBECTL_BIN=<bundle>/deps/bin/kubectl-linux-<arch> \
+  python3 scripts/lib/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer offline \
+  --helm-bin <bundle>/deps/bin/helm-linux-<arch> --dry-run
+KUBECTL_BIN=<bundle>/deps/bin/kubectl-linux-<arch> \
+  python3 scripts/lib/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer offline \
+  --helm-bin <bundle>/deps/bin/helm-linux-<arch> --handoff <path>
+
+# From the source tree instead:
+KUBECTL_BIN=<kubectl> python3 containerized/common/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer offline \
+  --helm-bin <helm> --dry-run
+KUBECTL_BIN=<kubectl> python3 containerized/common/llm_contract.py migrate-legacy \
+  --namespace <namespace> --release <release> --installer offline \
+  --helm-bin <helm> --handoff <path>
+```
+
+Required flags: `--namespace`, `--release`, `--installer online|offline`,
+`--helm-bin <helm>` (default `helm`), `--dry-run`, and `--handoff <path>`
+(apply mode). `KUBECTL_BIN` selects the kubectl used by the shared module
+(offline `install.sh` exports its resolved bundled kubectl; the standalone
+commands set it explicitly). The handoff file is non-secret JSON with mode
+0600; loading an existing handoff on POSIX requires mode exactly 0600
+(`chmod 600 <path>`). Migration creates the revisioned Secrets, adopts
+legacy-labelled installer resources (marking old shared LLM Secret/model
+ConfigMaps deprecated), and refuses Helm ownership conflicts (remediate
+through Helm).
+
+Then set `LLM_HANDOFF_FILE=<path>` in `config.env` and `LLM_MODE="keep"` (or
+leave `LLM_MODE` empty with no LLM model fields on an existing release), and
+rerun `scripts/install.sh --config config.env`. `LLM_HANDOFF_FILE` is ignored
+for `configure`/`clear`; current canonical Helm values take precedence when
+already present, and the installer clears the persisted `LLM_HANDOFF_FILE`
+after a successful upgrade.
+
+#### Explicit cleanup and rollback
+
+Deprecated installer-owned Secrets/ConfigMaps (superseded revisioned LLM
+Secrets and adopted legacy model ConfigMaps) are retained after a successful
+upgrade so `helm rollback` can restore earlier revisions. Delete them only
+with the explicit cleanup command, previewing with `--dry-run`:
+
+```bash
+# In the unpacked offline bundle:
+KUBECTL_BIN=<bundle>/deps/bin/kubectl-linux-<arch> \
+  python3 scripts/lib/llm_contract.py cleanup \
+  --namespace <namespace> --release <release> --installer offline --dry-run
+KUBECTL_BIN=<bundle>/deps/bin/kubectl-linux-<arch> \
+  python3 scripts/lib/llm_contract.py cleanup \
+  --namespace <namespace> --release <release> --installer offline
+
+# Source tree:
+KUBECTL_BIN=<kubectl> python3 containerized/common/llm_contract.py cleanup \
+  --namespace <namespace> --release <release> --installer offline --dry-run
+
+# `cleanup-legacy` is an alias with the same arguments.
+```
+
+Cleanup deletes only deprecated installer-owned resources for the selected
+installer and `--release`; ownership is checked and foreign/operator-owned
+resources are refused. It targets canonical revisioned LLM Secrets
+`<release>-<rc|oc>-llm-keys-rev-<16 hex>`, legacy `<release>-llm-keys`, the
+known unprefixed default legacy secret `openan-llm-keys` only for release
+`openan`, and release-prefixed deprecated ConfigMaps `<release>-...`.
+Unprefixed legacy model ConfigMaps (`registry-center-models` /
+`orchestration-center-models`) are not attributable to a release and are
+skipped with a warning for manual cleanup. Active resources are untouched.
+**Cleanup disables rollback to cleaned revisions**: once a deprecated
+Secret/ConfigMap is deleted, `helm rollback` to a revision that references it
+cannot restore it. `uninstall.sh` invokes cleanup with warning-only failure
+semantics; cleanup failures are warnings and can be rerun.
 
 ## Uninstall
 
@@ -541,9 +692,12 @@ scripts/uninstall.sh --config config.env
 ```
 
 Removes the Helm release, the in-cluster registry, and optionally the
-persistent volumes and namespace. Uninstalling is only for a full teardown —
-configuration changes and version upgrades go through
-[Changing configuration and upgrading](#changing-configuration-and-upgrading)
+persistent volumes and namespace. `uninstall.sh` also invokes
+`llm_contract.py cleanup --installer offline` (warning-only) to remove
+deprecated installer-owned Secrets/ConfigMaps; explicit cleanup deletes
+deprecated resources and disables rollback to cleaned revisions. Uninstalling
+is only for a full teardown — configuration changes and version upgrades go
+through [Changing configuration and upgrading](#changing-configuration-and-upgrading)
 instead.
 
 ---
@@ -558,8 +712,9 @@ instead.
 - **Switching the services to plain HTTP** — one switch re-points everything;
   see [Disabling in-cluster HTTPS](#disabling-in-cluster-https-plain-http-backends).
 - **Re-running install** — everything is idempotent: infrastructure and
-  Secrets are reused, and an existing Helm release is upgraded in place
-  (`helm upgrade --install`); see
+  non-LLM credentials are reused, and an existing Helm release is upgraded in
+  place (`helm upgrade --install`); LLM changes are controlled by `LLM_MODE`
+  (`configure` creates new revisioned LLM Secrets, `keep` preserves, `clear`
+  renders placeholders). See
   [Changing configuration and upgrading](#changing-configuration-and-upgrading).
-  Secrets are reused, not rotated — delete a Secret before re-running to
-  force a new credential.
+  Never delete LLM Secrets to rotate them; use `LLM_MODE=configure`.
