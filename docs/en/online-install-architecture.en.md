@@ -287,28 +287,37 @@ flowchart LR
     subgraph "configure.py"
         W[Interactive wizard<br/>components, image tags, models,<br/>signing, admin password;<br/>SQL/storage/hostname automatic]
         CS[Create Secrets via<br/>kubectl stdin]
-        CM[Create ConfigMaps via<br/>kubectl stdin]
         V[Write non-secret values<br/>deployment.generated.json]
     end
 
     subgraph "Kubernetes"
-        S[Secrets<br/>pg, rc-runtime, oc-runtime, rc-credentials]
-        C[ConfigMaps<br/>rc-models, oc-models]
+        S[Secrets<br/>db/admin/runtime/tls +<br/>revisioned LLM key Secrets]
+        C[Chart-rendered ConfigMaps<br/>registry-center-models,<br/>orchestration-center-models]
         H[Helm release<br/>openan]
     end
 
     P1-->B-->P4-->P5
     P5-->W
-    W-->CS & CM & V
+    W-->CS & V
     P6-->H
-    CS & CM-->S & C
+    CS-->S
+    H-->C
 ```
 
 **Secret handling**: `configure.py` uses `getpass` (TTY-guarded) for input,
 creates Secrets via `kubectl create -f -` with JSON through stdin — secrets
 never appear in command-line arguments, environment files, or values files.
 The generated values file (`deployment.generated.json`) contains only
-non-secret references (Secret/ConfigMap names, image tags, hosts).
+non-secret references (Secret/ConfigMap names, image tags, hosts). The wizard
+does not create model ConfigMaps; Helm renders fixed `registry-center-models` /
+`orchestration-center-models` from canonical LLM values (or mounts external
+`modelsConfigMap`) and `llmRevision` rolls Pods via `checksum/llm`.
+Installer-created Secrets use unified ownership metadata
+(`app.kubernetes.io/managed-by=openan-installer` plus
+`openan.kubernetes.io/installer`); legacy installer labels and old shared LLM
+layout are migration-only inputs for one-time `migrate-legacy`, and superseded
+revisioned LLM Secrets are marked deprecated (kept for `helm rollback`) until
+explicit release-scoped `cleanup`/`cleanup-legacy`.
 
 **Agent examples server**: when orchestration is deployed, the installer
 interactively offers to start the demo agents (`samples/start_agents_server.py`)
@@ -394,6 +403,7 @@ an existing Kubernetes Secret:
 | `registry.tls.existingSecret` | `server.cer`, `server_key.pem`, `cert_pwd`, `trust.cer` | RC pod (mounted files) |
 | `registry.signing.existingSecret` | `sign.cer`, `sign_key.pem`, `cert_pwd` | RC pod (mounted files) |
 | `orchestration.runtimeSecret` | `OC_ADMIN_INITIAL_PASSWORD`, `REGISTRY_ACCESS_TOKEN` | OC pod (envFrom) |
+| `registry.llm.<cap>.existingSecret` / `orchestration.llm.<cap>.existingSecret` / `orchestration.a2atLlm.existingSecret` | dedicated capability key (`registry-llm-<cap>-api-key`, `orchestration-llm-<cap>-api-key`, `orchestration-a2at-api-key`) | RC/OC pod env |
 | `orchestration.registryClientSecret` | `trust.cer`, `client.cer`, `client_key.pem` | OC → RC TLS |
 | `orchestration.tls.existingSecret` | Same as RC TLS | OC pod |
 | `frontend.backendTls.existingSecret` | `trust.cer` (+ `client.cer`, `client_key.pem`) | Designer nginx upstream verify |
@@ -402,6 +412,7 @@ an existing Kubernetes Secret:
 
 | ConfigMap | Content | Referenced by |
 |----------|---------|---------------|
+| chart-rendered default (when `modelsConfigMap` is unset) | `registry-center-models` / `orchestration-center-models` `models.yaml` | RC/OC pod (subPath mount) |
 | `registry.modelsConfigMap` | `models.yaml` (full LLM config) | RC pod (subPath mount) |
 | `orchestration.modelsConfigMap` | `models.yaml` | OC pod (subPath mount) |
 | `openan-frontend-nginx-config` | `default.conf` (nginx) | Designer pod (designer mode only) |
